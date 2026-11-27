@@ -1,7 +1,7 @@
 // Cases that already work, pinned so later parts of the placement rebuild can't
 // break them silently.
 import { describe, expect, it } from 'vitest';
-import { layoutTimeline, sectionContentNeeds, contentNeedBeats, storedTailSeconds, type LayoutClipInput } from './timelineLayout';
+import { layoutTimeline, sectionContentNeeds, contentNeedBeats, storedTailSeconds, endsPastSection, type LayoutClipInput } from './timelineLayout';
 
 const clip = (over: Partial<LayoutClipInput> & Pick<LayoutClipInput, 'id' | 'sectionName'>): LayoutClipInput => ({
   trackId: 't1',
@@ -574,5 +574,119 @@ describe('layoutTimeline — tails', () => {
     const clips = [clip({ id: 'x', sectionName: 'A', sectionOffset: 1, duration: 3, tailSeconds: 1 })];
     expect(sectionContentNeeds(clips).get('A')).toBe(3);
     expect(lay(clips, sections('A')).sections[0].contentNeed).toBe(3);
+  });
+});
+
+// Indirect changes (step 4h5): nothing writes the stored tail, the layout alone decides
+// where an overhang is cut. 120 bpm 4/4 unless a test says otherwise.
+describe('layoutTimeline — tails under indirect changes', () => {
+  const ordered = (...names: string[]) => names.map((name, i) => ({ name, sortOrder: i, baseLength: null }));
+
+  it('a section reorder moves an overhang between cut, uncut and ringing past the end; the stored end never moves', () => {
+    // a1: A's only clip, 3 s with a 2 s tail (A needs 1 s). b1: t1 in B at +0.5.
+    // C holds only t2 (2 s), so it never cuts a1.
+    const clips = [
+      clip({ id: 'a1', sectionName: 'A', duration: 3, tailSeconds: 2 }),
+      clip({ id: 'b1', sectionName: 'B', sectionOffset: 0.5, duration: 1 }),
+      clip({ id: 'c2', sectionName: 'C', trackId: 't2', duration: 2 }),
+    ];
+    const lay = (...names: string[]) => layoutTimeline({ sections: ordered(...names), clips, bpm: 120, timeSignature: '4/4' });
+    const endFromA = (l: ReturnType<typeof lay>) => l.clipEnds.get('a1')! - l.sections.find((s) => s.name === 'A')!.start;
+
+    // A, B, C: b1 is drawn at 1.5, inside a1's overhang → cut 1.5 (drawn to A's end + 0.5).
+    const abc = lay('A', 'B', 'C');
+    expect(abc.clipStarts.get('b1')).toBe(1.5);
+    expect(abc.clipTailCuts.get('a1')).toBe(1.5);
+    expect(abc.timelineEnd).toBe(4.5);
+
+    // A, C, B: the overhang hangs into C (nothing on t1) and ends at 3, before b1 at 3.5 → uncut.
+    const acb = lay('A', 'C', 'B');
+    expect(acb.sections.map((s) => [s.name, s.start, s.end])).toEqual([['A', 0, 1], ['C', 1, 3], ['B', 3, 4.5]]);
+    expect(acb.clipTailCuts.get('a1')).toBe(0);
+    expect(acb.timelineEnd).toBe(4.5);
+
+    // B, C, A: A is last, so the overhang rings past the last section and timelineEnd follows it.
+    const bca = lay('B', 'C', 'A');
+    expect(bca.sections[bca.sections.length - 1]).toMatchObject({ name: 'A', start: 3.5, end: 4.5 });
+    expect(bca.clipTailCuts.get('a1')).toBe(0);
+    expect(bca.timelineEnd).toBe(6.5);
+
+    // Every order: the same uncut end from A's start, and the sections keep their lengths.
+    for (const l of [abc, acb, bca]) {
+      expect(endFromA(l)).toBe(3);
+      expect(l.sections.find((s) => s.name === 'A')!.length).toBe(1);
+    }
+    // Back to A, B, C: the same cut again.
+    expect(lay('A', 'B', 'C').clipTailCuts.get('a1')).toBe(1.5);
+  });
+
+  it('a reorder that puts a pickup next: the pickup wins and the overhang is cut at the downbeat', () => {
+    const clips = [
+      clip({ id: 'a1', sectionName: 'A', duration: 3, tailSeconds: 2 }),
+      clip({ id: 'd1', sectionName: 'D', sectionOffset: -0.5, duration: 1 }),
+      clip({ id: 'c2', sectionName: 'C', trackId: 't2', duration: 2 }),
+    ];
+    const lay = (...names: string[]) => layoutTimeline({ sections: ordered(...names), clips, bpm: 120, timeSignature: '4/4' });
+    // A, D, C: d1's head is cut to A's end (1); a1 is cut there too, so nothing hangs over.
+    const adc = lay('A', 'D', 'C');
+    expect(adc.clipHeadCuts.get('d1')).toBe(0.5);
+    expect(adc.clipStarts.get('d1')).toBe(1);
+    expect(adc.clipTailCuts.get('a1')).toBe(2);
+    // A, C, D: d1 hangs back into C uncut (from 2.5); a1 ends at 3 → cut 0.5 there.
+    const acd = lay('A', 'C', 'D');
+    expect(acd.clipHeadCuts.get('d1')).toBe(0);
+    expect(acd.clipStarts.get('d1')).toBe(2.5);
+    expect(acd.clipTailCuts.get('a1')).toBe(0.5);
+  });
+
+  it('a faster tempo turns a tail hidden under a base length into an overhang; a slower one hides it again', () => {
+    // A has a base length of 8 beats. a1 is 3 s with a 2 s tail (needs 1 s). B: t2 only.
+    const input = (bpm: number) => ({
+      sections: [{ name: 'A', sortOrder: 0, baseLength: 8 }, { name: 'B', sortOrder: 1, baseLength: null }],
+      clips: [
+        clip({ id: 'a1', sectionName: 'A', duration: 3, tailSeconds: 2 }),
+        clip({ id: 'b2', sectionName: 'B', trackId: 't2', duration: 0.5 }),
+      ],
+      bpm,
+      timeSignature: '4/4',
+    });
+    // 120 bpm: A is 8 beats = 4 s; a1 ends at 3, inside it → hidden, nothing past A's end.
+    const slow = layoutTimeline(input(120));
+    expect(slow.sections[0]).toMatchObject({ lengthBeats: 8, end: 4 });
+    expect(endsPastSection(slow.clipEnds.get('a1')!, slow.sections[0].end, 120)).toBe(false);
+    expect(slow.timelineEnd).toBe(4.5);
+    // 240 bpm: A keeps its 8 beats, now 2 s; a1 still ends at 3 → it hangs over, and with
+    // nothing after it on t1 it rings past the last section.
+    const fast = layoutTimeline(input(240));
+    expect(fast.sections[0]).toMatchObject({ lengthBeats: 8, end: 2 });
+    expect(endsPastSection(fast.clipEnds.get('a1')!, fast.sections[0].end, 240)).toBe(true);
+    expect(fast.clipTailCuts.get('a1')).toBe(0);
+    expect(fast.timelineEnd).toBe(3);
+    // And back: hidden again.
+    expect(layoutTimeline(input(120))).toEqual(slow);
+  });
+
+  it('a time-signature change leaves overhangs (and everything but the bar numbers) alone', () => {
+    const lay = (timeSignature: string) => layoutTimeline({
+      sections: ordered('A', 'B', 'C'),
+      clips: [
+        clip({ id: 'a1', sectionName: 'A', duration: 3, tailSeconds: 2 }),
+        clip({ id: 'b1', sectionName: 'B', sectionOffset: 0.5, duration: 1 }),
+        clip({ id: 'c1', sectionName: 'C', duration: 6, tailSeconds: 3 }),
+      ],
+      bpm: 120,
+      timeSignature,
+    });
+    const strip = (l: ReturnType<typeof lay>) => ({
+      ...l,
+      sections: l.sections.map(({ startBar: _bar, ...s }) => s),
+    });
+    const four = lay('4/4');
+    expect(four.clipTailCuts.get('a1')).toBe(1.5);
+    expect(four.timelineEnd).toBe(four.sections[2].start + 6);
+    for (const ts of ['3/4', '6/8', '7/8', '5/4']) expect(strip(lay(ts))).toEqual(strip(four));
+    // Only the bar numbers move: C starts on beat 5 → bar 2 in 4/4, bar 1 in 6/8.
+    expect(four.sections[2].startBar).toBe(2);
+    expect(lay('6/8').sections[2].startBar).toBe(1);
   });
 });

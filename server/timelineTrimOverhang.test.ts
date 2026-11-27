@@ -437,6 +437,38 @@ describe.skipIf(!fs.existsSync(SOURCE))('overhangs through trims, apply-to-insta
       expect(row('y').tail).toBe(0);
       expect(sectionLength('Intro')).toBeCloseTo(10);
     });
+
+    // Step 4h5: Replace on the clip that CUTS an overhang keeps that clip's offset, so
+    // the cut (and the overhanging clip's stored tail) doesn't change.
+    it('Replace on the next clip that cuts an overhang (longer or shorter file) leaves the cut unchanged', async () => {
+      add('x', { section: 'Intro', offset: 5, duration: 10, trimStart: 2, trimEnd: 7, tail: 2 });
+      add('n', { section: 'Verse', offset: 1, duration: 1 }); // drawn at 9: x (to 10) is cut by 1
+      expect(tailCut('x')).toBeCloseTo(1);
+      const before = row('x');
+      for (const duration of [3, 0.6]) {
+        const res = await replace('n', duration);
+        expect(res.status).toBe(200);
+        expect(row('n').offset).toBeCloseTo(1);
+        expect(drawnStart('n')).toBeCloseTo(9);
+        expect(tailCut('x')).toBeCloseTo(1);
+        expect(row('x')).toEqual(before);
+        expect(sectionLength('Intro')).toBeCloseTo(8);
+      }
+    });
+
+    it("Replace on a next-section pickup that cuts an overhang leaves the cut unchanged (the pickup wins)", async () => {
+      add('x', { section: 'Intro', offset: 5, duration: 10, trimStart: 2, trimEnd: 7, tail: 2 });
+      add('p', { section: 'Verse', offset: -0.5, duration: 1 }); // head cut to Intro's end (8)
+      expect(drawnStart('p')).toBeCloseTo(8);
+      expect(tailCut('x')).toBeCloseTo(2);
+      const before = row('x');
+      const res = await replace('p', 2);
+      expect(res.status).toBe(200);
+      expect(row('p').offset).toBeCloseTo(-0.5);
+      expect(drawnStart('p')).toBeCloseTo(8);
+      expect(tailCut('x')).toBeCloseTo(2);
+      expect(row('x')).toEqual(before);
+    });
   });
 
   // Step 4h4a: what the client now sends for a trim, worked out exactly as TimelineClip

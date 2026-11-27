@@ -111,7 +111,7 @@ type ApiTrack = {
     trimEnd: number | null;
     bucketClipId: string | null;
     sectionOffset: number | null;
-    tailSeconds?: number; // timeline_clips.tail_seconds; 0 for every clip until 4h2
+    tailSeconds?: number; // timeline_clips.tail_seconds: the overhang past the section's end (0 for full takes)
   }[];
 };
 
@@ -5222,10 +5222,19 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
                       {/* One bar per track row that has clips in this section — the old
                           DragOverlay's shapes, without its header label — plus its pickups,
                           hanging before the ghost's start at their stored offset, uncut
-                          (the ghost shows the stored arrangement, not the layout's head cut). */}
+                          (the ghost shows the stored arrangement, not the layout's head cut),
+                          and the mirror for overhangs (4h5): the part of the track's last clip
+                          past the section's end, hanging past the ghost's end at its full
+                          stored length (uncut, even when the layout cuts it now) and dimmed
+                          like OverhangMarker. A hidden tail (inside the section) draws nothing. */}
                       {tracks.map((track) => {
                         const sectionClips = track.clips.filter((c) => c.sectionName === activeSectionName && !c.isFullTake);
                         const pickups = sectionClips.filter(isPickupClip);
+                        // The clip that ends furthest right; only the last clip can overhang.
+                        const overhangEnd = sectionClips.reduce(
+                          (end, c) => Math.max(end, (c.sectionOffset ?? 0) + clipLength(c)), -Infinity,
+                        );
+                        const overhang = endsPastSection(overhangEnd, sec.duration, bpm) ? overhangEnd - sec.duration : 0;
                         return (
                           <div key={track.id} className="relative h-16 flex items-center px-1.5">
                             {sectionClips.some((c) => !isPickupClip(c)) && (
@@ -5242,6 +5251,18 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
                                 }}
                               />
                             ))}
+                            {overhang > 0 && (
+                              <div
+                                className="absolute top-4 h-8 rounded overflow-hidden"
+                                style={{
+                                  left: sec.duration * zoom,
+                                  width: overhang * zoom,
+                                  backgroundColor: trackDisplayColor(track),
+                                }}
+                              >
+                                <div className="absolute inset-0 bg-black/35" />
+                              </div>
+                            )}
                           </div>
                         );
                       })}
