@@ -1,8 +1,9 @@
 // Step 4h5: indirect changes never write timeline_clips.tail_seconds. Section reorder,
-// section hide (per track and song-wide), track hide, Remove, Smart Clear and base-
-// length writes only change what's around an overhanging clip; the layout alone decides
+// section hide (per track and song-wide), track hide, Remove and Smart Clear only
+// change what's around an overhanging clip; the layout alone decides
 // where its overhang is cut ("cut, don't push"), and the full overhang comes back when
-// the clip that cut it goes. Runs the real routes over HTTP with a stub session against
+// the clip that cut it goes. (The section-end handle is the exception since step 4h6:
+// a stored base length uses up the overhangs it covers — sectionEndTails.test.ts.) Runs the real routes over HTTP with a stub session against
 // a throwaway SQLite file with patchbay.db's schema only (no data; patchbay.db is opened
 // read-only), as timelineTailSeconds.test.ts does. Skipped when there is no local
 // patchbay.db to copy the schema from.
@@ -170,15 +171,16 @@ describe.skipIf(!fs.existsSync(SOURCE))('indirect changes never write tail_secon
     expect(tailCut('x')).toBeCloseTo(1);
   });
 
-  it('base length: adding space hides the overhang, fit to content brings it back; the tail is never written', async () => {
-    // 24 beats = 12 s at 120 bpm: x (to 10) ends inside Intro.
+  it('base length: a stored length that covers the overhang uses it up for good; fit to content leaves it gone', async () => {
+    // 24 beats = 12 s at 120 bpm: x (full end 10) is covered completely, tail 0.
     expect(await send('PUT', '/api/songs/s1/sections/base-length', { section: 'Intro', baseLength: 24 })).toBe(200);
     expect(sectionEnd('Intro')).toBeCloseTo(12);
     expect(tailCut('x')).toBe(0);
-    expect(tail('x')).toBe(2);
+    expect(tail('x')).toBe(0);
+    // Fit to Content: Intro now ends where x does (10 s); nothing hangs over any more.
     expect(await send('PUT', '/api/songs/s1/sections/base-length', { section: 'Intro', baseLength: null })).toBe(200);
-    expect(sectionEnd('Intro')).toBeCloseTo(8);
-    expect(tailCut('x')).toBeCloseTo(1);
-    expect(tail('x')).toBe(2);
+    expect(sectionEnd('Intro')).toBeCloseTo(10);
+    expect(tailCut('x')).toBe(0);
+    expect(tail('x')).toBe(0);
   });
 });

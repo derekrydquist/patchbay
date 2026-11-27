@@ -4,6 +4,7 @@ import {
   MAX_SECTION_BASE_BEATS, isValidBaseLength, parseSectionBaseLengthBody,
   sectionEndRange, nearestSectionEndStop, baseLengthForEnd, formatBarsAndBeats, sectionEndReadout, sectionEndRelease,
   addsVisibleSpace, canFitToContent, shouldSendBaseLength,
+  tailsAfterSectionEnd, contentNeedAfterSectionEnd, type SectionEndClip,
 } from './sectionBaseLength';
 
 describe('parseSectionBaseLengthBody', () => {
@@ -187,5 +188,84 @@ describe('shouldSendBaseLength', () => {
     expect(shouldSendBaseLength(12, null)).toBe(true);
     expect(shouldSendBaseLength(null, 8)).toBe(true);
     expect(shouldSendBaseLength(12, 16)).toBe(true);
+  });
+});
+
+// Step 4h6: a stored base length uses up the overhangs it covers.
+describe('tailsAfterSectionEnd', () => {
+  const clip = (id: string, c: Partial<SectionEndClip>): SectionEndClip => ({
+    id, sectionName: 'Intro', sectionOffset: 0, duration: 6, trimStart: 0, trimEnd: null, isFullTake: false, tailSeconds: 0, ...c,
+  });
+
+  it('fully covered → 0; partly covered → what still reaches past the end', () => {
+    const x = clip('x', { tailSeconds: 2 }); // full end 6
+    expect(tailsAfterSectionEnd([x], 'Intro', 8)).toEqual(new Map([['x', 0]]));
+    expect(tailsAfterSectionEnd([x], 'Intro', 6)).toEqual(new Map([['x', 0]]));
+    expect(tailsAfterSectionEnd([x], 'Intro', 5).get('x')).toBeCloseTo(1);
+  });
+
+  it('a tail never grows: an end before the in-section end leaves it alone', () => {
+    const x = clip('x', { tailSeconds: 2 }); // in-section end 4
+    expect(tailsAfterSectionEnd([x], 'Intro', 4).size).toBe(0);
+    expect(tailsAfterSectionEnd([x], 'Intro', 3).size).toBe(0);
+  });
+
+  it('uses the trimmed length and the offset', () => {
+    const x = clip('x', { sectionOffset: 1, duration: 10, trimStart: 2, trimEnd: 7, tailSeconds: 2 }); // full end 6
+    expect(tailsAfterSectionEnd([x], 'Intro', 5.5).get('x')).toBeCloseTo(0.5);
+  });
+
+  it('only changed clips are returned; other sections, full takes and tail-less clips are skipped', () => {
+    const changes = tailsAfterSectionEnd([
+      clip('x', { tailSeconds: 2 }),
+      clip('none', { duration: 3 }),
+      clip('ft', { isFullTake: true, tailSeconds: 2 }),
+      clip('verse', { sectionName: 'Verse', tailSeconds: 2 }),
+    ], 'Intro', 10);
+    expect(Array.from(changes.keys())).toEqual(['x']);
+  });
+
+  it('a stale hidden tail on a clip that isn\'t last is cleared', () => {
+    expect(tailsAfterSectionEnd([clip('h', { duration: 2, tailSeconds: 1 })], 'Intro', 5).get('h')).toBe(0);
+  });
+
+  it('a stored tail is read as the layout reads it (bad values = 0, capped at the trimmed length)', () => {
+    expect(tailsAfterSectionEnd([clip('bad', { tailSeconds: -1 }), clip('nan', { tailSeconds: NaN })], 'Intro', 1).size).toBe(0);
+    // A tail longer than the clip counts as the clip's length (6): full end 6, end 2 → 4.
+    expect(tailsAfterSectionEnd([clip('big', { tailSeconds: 9 })], 'Intro', 2).get('big')).toBeCloseTo(4);
+  });
+
+  it('no rounding: a few milliseconds left over stay', () => {
+    const tail = tailsAfterSectionEnd([clip('x', { duration: 6.003, tailSeconds: 2.003 })], 'Intro', 6).get('x')!;
+    expect(tail).toBeGreaterThan(0);
+    expect(tail).toBeCloseTo(0.003, 9);
+  });
+
+  it('a non-finite end changes nothing', () => {
+    expect(tailsAfterSectionEnd([clip('x', { tailSeconds: 2 })], 'Intro', NaN).size).toBe(0);
+  });
+});
+
+describe('contentNeedAfterSectionEnd', () => {
+  const clip = (id: string, c: Partial<SectionEndClip>): SectionEndClip => ({
+    id, sectionName: 'Intro', sectionOffset: 0, duration: 6, trimStart: 0, trimEnd: null, isFullTake: false, tailSeconds: 0, ...c,
+  });
+
+  it('space an overhang fills is content, not empty', () => {
+    const x = clip('x', { tailSeconds: 2 }); // in-section end 4, full end 6
+    expect(contentNeedAfterSectionEnd([x], 'Intro', 4)).toBeCloseTo(4);
+    expect(contentNeedAfterSectionEnd([x], 'Intro', 5)).toBeCloseTo(5);  // partly covered
+    expect(contentNeedAfterSectionEnd([x], 'Intro', 8)).toBeCloseTo(6);  // fully covered: 2 s empty
+  });
+
+  it('the furthest end across every clip in the section', () => {
+    const clips = [clip('x', { tailSeconds: 2 }), clip('b', { duration: 5 }), clip('ft', { isFullTake: true, duration: 20 })];
+    expect(contentNeedAfterSectionEnd(clips, 'Intro', 4)).toBeCloseTo(5);
+    expect(contentNeedAfterSectionEnd(clips, 'Intro', 5.5)).toBeCloseTo(5.5);
+  });
+
+  it('undefined for a section with no non-full-take clips', () => {
+    expect(contentNeedAfterSectionEnd([clip('ft', { isFullTake: true })], 'Intro', 4)).toBeUndefined();
+    expect(contentNeedAfterSectionEnd([clip('x', {})], 'Verse', 4)).toBeUndefined();
   });
 });

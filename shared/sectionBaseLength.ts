@@ -2,6 +2,8 @@
 // fit to content). PUT /api/songs/:songId/sections/base-length validates its body here,
 // and the client's handle uses the same limit. Pure — no React, DOM or Node APIs.
 
+import { effectiveLength, storedTailSeconds, type LayoutClipInput } from './timelineLayout';
+
 // The longest base length the handle may set, in beats (1024 bars of 4/4).
 export const MAX_SECTION_BASE_BEATS = 4096;
 
@@ -149,4 +151,54 @@ export function canFitToContent(
 // row), which would change nothing and only log a section-length-changed row.
 export function shouldSendBaseLength(storedBaseLength: number | null | undefined, next: number | null): boolean {
   return next !== null || (storedBaseLength !== null && storedBaseLength !== undefined);
+}
+
+// ── The handle uses up overhangs (step 4h6) ───────────────────────────────────
+// A handle release that stores a base length is a deliberate choice of where the
+// section ends: every clip in it that reached past that end hangs over only by what
+// still reaches past it, and a clip it covers completely is a normal clip again.
+// Side effects (another track's longer clip, a tempo change, a bandmate's edit) never
+// use this; they only hide an overhang. A null write (Fit to Content, fit) never does.
+
+export type SectionEndClip = Pick<LayoutClipInput,
+  'id' | 'sectionName' | 'sectionOffset' | 'duration' | 'trimStart' | 'trimEnd' | 'isFullTake' | 'tailSeconds'>;
+
+// The clips of `sectionName` (non-full-take) whose tail changes when the section ends
+// `endSeconds` after its start, with their new tail: min(stored tail, max(0, full end −
+// endSeconds)), the full end being sectionOffset + trimmed length, counted from the
+// section's start. A tail never grows; clips whose tail stays are left out. No rounding
+// beyond float arithmetic: a few milliseconds left over stay stored. The stored tail is
+// read as the layout reads it (storedTailSeconds).
+export function tailsAfterSectionEnd(
+  clips: SectionEndClip[], sectionName: string, endSeconds: number,
+): Map<string | number, number> {
+  const changes = new Map<string | number, number>();
+  if (!Number.isFinite(endSeconds)) return changes;
+  for (const clip of clips) {
+    if (clip.isFullTake || clip.sectionName !== sectionName) continue;
+    const tail = storedTailSeconds(clip);
+    if (tail <= 0) continue;
+    const fullEnd = (clip.sectionOffset ?? 0) + effectiveLength(clip);
+    const next = Math.min(tail, Math.max(0, fullEnd - endSeconds));
+    if (next !== tail) changes.set(clip.id, next);
+  }
+  return changes;
+}
+
+// The section's content need (seconds from its start, as sectionContentNeeds counts
+// it) once a section end at `endSeconds` has used up its overhangs
+// (tailsAfterSectionEnd) — so the space an overhang fills doesn't count as empty.
+// undefined when the section has no non-full-take clips (it isn't on the timeline).
+export function contentNeedAfterSectionEnd(
+  clips: SectionEndClip[], sectionName: string, endSeconds: number,
+): number | undefined {
+  const tails = tailsAfterSectionEnd(clips, sectionName, endSeconds);
+  let need: number | undefined;
+  for (const clip of clips) {
+    if (clip.isFullTake || clip.sectionName !== sectionName) continue;
+    const tail = tails.get(clip.id) ?? storedTailSeconds(clip);
+    const end = (clip.sectionOffset ?? 0) + effectiveLength(clip) - tail;
+    need = need === undefined ? end : Math.max(need, end);
+  }
+  return need;
 }

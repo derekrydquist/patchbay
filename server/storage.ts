@@ -29,7 +29,8 @@ import {
 } from "@shared/schema";
 import { type ClipDependents, type TaskStatus, taskStatusAfterVersionLeaves } from "@shared/clip-dependents";
 import { layoutTimeline, sectionContentNeeds, contentNeedBeats, effectiveLength, endsPastSection, type TimelineLayout, type TimelineLayoutInput } from "@shared/timelineLayout";
-import { isValidBaseLength } from "@shared/sectionBaseLength";
+import { isValidBaseLength, tailsAfterSectionEnd } from "@shared/sectionBaseLength";
+import { secondsPerBeat } from "@shared/musicalTime";
 import { moveSection, placeFirstClipSection, type SectionPlacementHint } from "@shared/sectionOrder";
 import { findOverlap, toPlacementClip, appendOffset, trimEndBeforeNext, trimNeighbours, clampTrim, minTrimLength, pickupLeftLimit, pickupOffsetError, tailWriteError, tailAfterTrim, tailAfterReplace, nextClipStop, nextPickupStop, MIN_TRIM_LENGTH, PLACEMENT_EPSILON, type PlacementClip, type SentTail } from "@shared/timelinePlacement";
 
@@ -895,8 +896,14 @@ export function moveSongSection(songId: string, section: string, before: string 
 // its content needs now (contentNeedBeats: rounded up to the next beat, at least one
 // beat) is stored as NULL instead of being refused — a bandmate may have added content
 // since the handle was dragged — so a stored base length always adds empty space when
-// it's written. Arrangement only: no clip moves, nothing else is written. Returns the
-// stored value.
+// it's written. Returns the stored value.
+// Overhangs (step 4h6): a stored base length (never NULL, so not Fit to Content, a
+// release at fit, or a value clamped to NULL) uses up overhangs in that section — every
+// non-full-take clip in it on an active track (songLayoutInput's clips) gets tail =
+// min(its stored tail, max(0, full end − the new end)), all from the section's start
+// (shared tailsAfterSectionEnd); only changed rows are written. The clamp above reads
+// the content need BEFORE the tails change, so a deliberate length is kept even when it
+// only partly covers an overhang. No clip moves.
 export function setSongSectionBaseLength(songId: string, sectionName: string, baseLength: number | null): number | null {
   if (!isValidBaseLength(baseLength)) {
     throw new SectionBaseLengthError("baseLength must be null or a whole number of beats from 1 to 4096");
@@ -910,6 +917,11 @@ export function setSongSectionBaseLength(songId: string, sectionName: string, ba
     const stored = baseLength !== null && baseLength > contentNeedBeats(need, input.bpm) ? baseLength : null;
     sqlite.prepare("UPDATE song_sections SET base_length = ? WHERE song_id = ? AND section_name = ?")
       .run(stored, songId, sectionName);
+    if (stored !== null) {
+      const tails = tailsAfterSectionEnd(input.clips, sectionName, stored * secondsPerBeat(input.bpm));
+      const updateTail = sqlite.prepare("UPDATE timeline_clips SET tail_seconds = ? WHERE id = ?");
+      for (const [id, tail] of Array.from(tails)) updateTail.run(tail, id);
+    }
     return stored;
   })();
 }
