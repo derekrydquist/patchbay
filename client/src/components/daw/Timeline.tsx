@@ -57,7 +57,7 @@ import { Ruler } from './Ruler';
 import { DEFAULT_BPM, snapGridSeconds, parseTimeSignature, secondsPerBeat } from '@/lib/musical-time';
 import { layoutTimeline, sectionAt, effectiveLength, contentNeedBeats, endsPastSection, type TimelineLayout } from '@shared/timelineLayout';
 import { clipDragPreviewSections } from '@shared/clipDragFloor';
-import { sectionEndRange, nearestSectionEndStop, baseLengthForEnd, sectionEndReadout, sectionEndRelease, addsVisibleSpace, canFitToContent, shouldSendBaseLength, type SectionEndRange } from '@shared/sectionBaseLength';
+import { sectionEndRange, nearestSectionEndStop, sectionEndReadout, sectionEndRelease, addsVisibleSpace, canFitToContent, shouldSendBaseLength, sectionEndPreview, visibleContentBeats, sectionVisibleEndBeat, tailsAfterSectionEnd, type SectionEndRange, type SectionEndClip } from '@shared/sectionBaseLength';
 import { playedSpan, hasPlayedLength } from '@/lib/clip-span';
 import { MIN_ZOOM, MAX_ZOOM, DEFAULT_ZOOM, parseSavedZoom } from '@/lib/timeline-zoom';
 import { placeDraggedClip, computeFileDropPlacement, toPlacementClip, appendOffset, pickupLeftLimit, nextPickupStop, clipDragMinOffset, placementChanged, startPickupDrag, pickupAllowed, afterPickupPlacement, nextClipStop, startOverhangDrag, overhangAllowed, afterOverhangPlacement, clipDragMaxOffset, tailAtDragStart, PLACEMENT_EPSILON, type PickupDragState, type OverhangDragState, type OverhangLimits } from '@shared/timelinePlacement';
@@ -167,6 +167,32 @@ function deriveLayout(
     }))),
     bpm,
     timeSignature,
+  });
+}
+
+// The stored clips as the section-end handle's shared helpers read them
+// (sectionEndPreview, tailsAfterSectionEnd) — the same fields deriveLayout passes the
+// layout, full takes with tail 0.
+function sectionEndClips(tracks: Track[]): SectionEndClip[] {
+  return tracks.flatMap((t) => t.clips.map((c) => ({
+    id: c.id,
+    sectionName: c.sectionName,
+    sectionOffset: c.sectionOffset ?? null,
+    duration: c.duration,
+    trimStart: c.trimStart ?? 0,
+    trimEnd: c.trimEnd ?? null,
+    isFullTake: !!c.isFullTake,
+    tailSeconds: c.isFullTake ? 0 : (c.tailSeconds ?? 0),
+  })));
+}
+
+// Tracks with the given clips' stored tails replaced (a section-end handle's preview or
+// its optimistic update). A track none of whose clips change keeps its object.
+function withTails(tracks: Track[], tails: ReadonlyMap<string | number, number>): Track[] {
+  if (tails.size === 0) return tracks;
+  return tracks.map((t) => {
+    if (!t.clips.some((c) => tails.has(c.id))) return t;
+    return { ...t, clips: t.clips.map((c) => (tails.has(c.id) ? { ...c, tailSeconds: tails.get(c.id)! } : c)) };
   });
 }
 
@@ -3571,13 +3597,38 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
   // when nothing was sent. mutateAsync, not mutate's own callbacks: those fire only for
   // the latest call, and a second save made before this one settles must not strand a
   // drag's poll hold.
+  // A number the server will store (above the content need, its own clamp) uses up the
+  // overhangs it covers completely (4h6: tail 0; a clip still reaching past the end
+  // keeps its whole tail): the same tails are written into the tracks at once
+  // (shared tailsAfterSectionEnd) and put back if the save fails; then the timeline is
+  // refetched so the tracks match the server, before the promise settles (a handle
+  // drag's poll hold lasts until then). null (Fit to Content, fit) and a number the
+  // server would clamp to NULL touch no tails and refetch only the sections, as before.
   const saveSectionBaseLength = (name: string, baseLength: number | null): Promise<void> | null => {
     const previous = queryClient.getQueryData<SongSectionRow[]>(songSectionsKey(songId));
     const stored = previous?.find((r) => r.name === name)?.baseLength;
     if (!shouldSendBaseLength(stored, baseLength)) return null;
     if (previous) setSectionRowsCache(previous.map((r) => (r.name === name ? { ...r, baseLength } : r)));
-    return sectionBaseLengthMutation.mutateAsync({ section: name, baseLength, previous })
-      .then(() => undefined, () => { /* rolled back and toasted in onError */ });
+    const sec = layout.sections.find((s) => s.name === name);
+    const usesUpTails = baseLength !== null && !!sec && baseLength > contentNeedBeats(sec.contentNeed, bpm);
+    const timelineKey = [`/api/songs/${songId}/timeline`];
+    const tails = usesUpTails
+      ? tailsAfterSectionEnd(sectionEndClips(trackState), name, baseLength * secondsPerBeat(bpm), bpm)
+      : new Map<string | number, number>();
+    const tailsBefore = new Map<string | number, number>(trackState.flatMap((t) => t.clips)
+      .filter((c) => tails.has(c.id))
+      .map((c) => [c.id, c.tailSeconds ?? 0] as const));
+    if (tails.size > 0) {
+      queryClient.cancelQueries({ queryKey: timelineKey });
+      setTracks((prev) => withTails(prev, tails));
+    }
+    const save = sectionBaseLengthMutation.mutateAsync({ section: name, baseLength, previous })
+      .then(() => undefined, () => {
+        // Rolled back and toasted in onError (the sections); the tails go back here.
+        if (tailsBefore.size > 0) setTracks((prev) => withTails(prev, tailsBefore));
+      });
+    if (!usesUpTails) return save;
+    return save.then(() => queryClient.invalidateQueries({ queryKey: timelineKey }).catch(() => {}));
   };
   const saveSectionBaseLengthRef = useRef(saveSectionBaseLength);
   saveSectionBaseLengthRef.current = saveSectionBaseLength;
@@ -4711,15 +4762,25 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
   // A loose file's frozen preview (looseConfirm, while its confirm dialog is open) is
   // drawn the same way.
   const activeDragPreview = looseConfirm?.placement ?? clipDragPreview;
+  // What the section-end handle's picked stop would save (shared sectionEndPreview):
+  // the base length (null = fit), the overhangs in that section it covers completely
+  // (tail 0). Preview only:
+  // nothing is written until the release. null while the end is where it was at drag
+  // start: a release there sends nothing (sectionEndRelease), so nothing is used up.
+  const sectionEndDragPreview = React.useMemo(() => (sectionEndDrag && sectionEndDrag.endBeat !== sectionEndDrag.storedEndBeat
+    ? sectionEndPreview(sectionEndClips(trackState), sectionEndDrag.name, sectionEndDrag.range, sectionEndDrag.endBeat, bpm)
+    : null), [sectionEndDrag, trackState, bpm]);
   // A section-end handle drag is drawn the same way: the stored clips with that
-  // section's base length set to the picked end (null = fit, at the minimum), so every
-  // later section slides with its clips on every track and cut pickups update live.
+  // section's base length set to the picked end (null = fit, at the minimum) and the
+  // overhangs it covers completely used up (4h6: as the server will save them; a null
+  // end touches no tail), so every later section slides with its clips on every track
+  // and cut pickups update live.
   const clipDragLayout = React.useMemo(() => {
     if (sectionEndDrag) {
-      if (sectionEndDrag.endBeat === sectionEndDrag.storedEndBeat) return null;
-      const baseLength = baseLengthForEnd(sectionEndDrag.range, sectionEndDrag.endBeat);
+      if (!sectionEndDragPreview) return null;
+      const { baseLength, tails } = sectionEndDragPreview;
       const previewSections = sections.map((s) => (s.name === sectionEndDrag.name ? { ...s, baseLength } : s));
-      return deriveLayout(trackState, previewSections, bpm, timeSignature);
+      return deriveLayout(withTails(trackState, tails), previewSections, bpm, timeSignature);
     }
     const preview = activeDragPreview;
     if (!preview || !preview.changed) return null;
@@ -4748,8 +4809,16 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
       homeSection: preview.sectionName,
     });
     return deriveLayout(previewTracks, previewSections, bpm, timeSignature);
-  }, [sectionEndDrag, activeDragPreview, trackState, sections, layout, bpm, timeSignature]);
+  }, [sectionEndDrag, sectionEndDragPreview, activeDragPreview, trackState, sections, layout, bpm, timeSignature]);
   const displayLayout = clipDragLayout ?? layout;
+  // Where the handle readout's empty space starts: the dragged section's visible
+  // content end on the drawn layout (sectionVisibleEndBeat), the faint mark's test.
+  const sectionEndDragName = sectionEndDrag?.name ?? null;
+  const sectionEndFilledBeat = React.useMemo(() => {
+    if (sectionEndDragName === null) return undefined;
+    const sec = displayLayout.sections.find((s) => s.name === sectionEndDragName);
+    return sec ? sectionVisibleEndBeat(sec, bpm) : undefined;
+  }, [sectionEndDragName, displayLayout, bpm]);
   // The tracks as drawn: every clip at its preview-layout start and head cut (a push can
   // take a later pickup's room away, or give it back), except the dragged
   // clip (it floats). A track none of whose clips move keeps its object, so its
@@ -4821,12 +4890,14 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
     return displayLayout.sections
       .filter((sec) => storedBaseLengths.has(sec.name))
       .map((sec) => {
-        const needBeats = contentNeedBeats(sec.contentNeed, bpm);
+        // Empty space only after every clip's full end (an overhanging clip fills its
+        // section): the same test as the handle's readout.
+        const visibleBeats = visibleContentBeats(sec.fullContentEnd, bpm);
         return {
           name: sec.name,
           endPx: TRACK_PANEL_WIDTH + sec.end * zoom,
-          addsSpace: addsVisibleSpace(sec.lengthBeats, needBeats),
-          canFit: canFitToContent(storedBaseLengths.get(sec.name), sec.lengthBeats, needBeats, sectionMenuInteractive),
+          addsSpace: addsVisibleSpace(sec.lengthBeats, visibleBeats),
+          canFit: canFitToContent(storedBaseLengths.get(sec.name), sec.lengthBeats, visibleBeats, sectionMenuInteractive),
         };
       });
   }, [displayLayout, storedBaseLengths, zoom, bpm, sectionMenuInteractive]);
@@ -5196,7 +5267,7 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
               {activeSectionName !== null && <SectionDragTag name={activeSectionName} tagRef={sectionDragTagRef} />}
               {sectionEndDrag !== null && (
                 <SectionDragTag
-                  name={sectionEndReadout(sectionEndDrag.name, sectionEndDrag.range, sectionEndDrag.endBeat, parseTimeSignature(timeSignature).beatsPerBar)}
+                  name={sectionEndReadout(sectionEndDrag.name, sectionEndDrag.range, sectionEndDrag.endBeat, parseTimeSignature(timeSignature).beatsPerBar, sectionEndFilledBeat)}
                   tagRef={sectionEndTagRef}
                 />
               )}

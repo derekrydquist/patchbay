@@ -2,7 +2,8 @@
 // fit to content). PUT /api/songs/:songId/sections/base-length validates its body here,
 // and the client's handle uses the same limit. Pure — no React, DOM or Node APIs.
 
-import { effectiveLength, storedTailSeconds, type LayoutClipInput } from './timelineLayout';
+import { effectiveLength, storedTailSeconds, contentNeedBeats, endsPastSection, type LayoutClipInput } from './timelineLayout';
+import { secondsPerBeat } from './musicalTime';
 
 // The longest base length the handle may set, in beats (1024 bars of 4/4).
 export const MAX_SECTION_BASE_BEATS = 4096;
@@ -97,12 +98,17 @@ export function formatBarsAndBeats(beats: number, beatsPerBar: number): string {
 }
 
 // The handle's readout: "<Section> · fit" at the minimum, otherwise
-// "<Section> · <length> (+<empty> empty)".
-export function sectionEndReadout(name: string, range: SectionEndRange, endBeat: number, beatsPerBar: number): string {
+// "<Section> · <length> (+<empty> empty)". The empty space runs from `filledEndBeat`
+// (the section's visible content end — sectionVisibleEndBeat; the minimum end when
+// left out) to the end; with none, "<Section> · <length>".
+export function sectionEndReadout(
+  name: string, range: SectionEndRange, endBeat: number, beatsPerBar: number, filledEndBeat: number = range.minEndBeat,
+): string {
   if (endBeat <= range.minEndBeat) return `${name} · fit`;
   const length = formatBarsAndBeats(endBeat - range.startBeat, beatsPerBar);
-  const empty = formatBarsAndBeats(endBeat - range.minEndBeat, beatsPerBar);
-  return `${name} · ${length} (+${empty} empty)`;
+  const emptyBeats = endBeat - Math.max(range.minEndBeat, filledEndBeat);
+  if (emptyBeats <= 0) return `${name} · ${length}`;
+  return `${name} · ${length} (+${formatBarsAndBeats(emptyBeats, beatsPerBar)} empty)`;
 }
 
 // What a handle release sends: { baseLength } to save, or null to send nothing.
@@ -122,29 +128,46 @@ export function sectionEndRelease(
   return null;
 }
 
-// ── "Fit to Content" (step 4g3) ───────────────────────────────────────────────
+// ── Empty space, the faint gold mark and "Fit to Content" ─────────────────────
 
-// Whether a section's drawn length adds empty space after its content you can see:
-// its length (beats) is more than its content need (contentNeedBeats). The faint gold
-// added-space mark and "Fit to Content" both use this, so they never disagree.
-export function addsVisibleSpace(lengthBeats: number, needBeats: number): boolean {
-  return lengthBeats > needBeats;
+// Where a section's visible content ends, in whole beats from its start: the furthest
+// full end of its clips (LayoutSection.fullContentEnd: offset + trimmed length, stored
+// tails included — an overhanging clip fills its section right to the end), rounded up
+// to a beat like the layout (contentNeedBeats), at least one beat. With no overhangs it
+// is the content need. Only space after it is empty: the handle's readout, the faint
+// gold mark and Fit to Content all measure from here, so they never disagree.
+export function visibleContentBeats(fullContentEndSeconds: number, bpm: number | null): number {
+  return contentNeedBeats(fullContentEndSeconds, bpm);
+}
+
+// The same, in whole beats from song time 0 (a layout section's startBeat added).
+export function sectionVisibleEndBeat(
+  section: { startBeat: number; fullContentEnd: number }, bpm: number | null,
+): number {
+  return section.startBeat + visibleContentBeats(section.fullContentEnd, bpm);
+}
+
+// Whether a section's drawn length adds empty space after its visible content: its
+// length (beats) is more than visibleContentBeats. A section whose clip still hangs
+// over has none. The faint gold added-space mark and "Fit to Content" both use this.
+export function addsVisibleSpace(lengthBeats: number, visibleBeats: number): boolean {
+  return lengthBeats > visibleBeats;
 }
 
 // Whether the section header menu's "Fit to Content" is enabled: only for a section
 // with a song_sections row (storedBaseLength undefined = no row, an orphan) whose stored
-// base length adds visible empty space (addsVisibleSpace), and only while the
-// section-end handles are interactive (no other drag or trim running). A stored value
-// hidden under the content is left alone: no menu path clears it (the handle's release
-// at fit still does — sectionEndRelease).
+// base length adds empty space after its visible content (addsVisibleSpace), and only
+// while the section-end handles are interactive (no other drag or trim running). A
+// stored value hidden under the content (or under an overhang) is left alone: no menu
+// path clears it (the handle's release at fit still does — sectionEndRelease).
 export function canFitToContent(
   storedBaseLength: number | null | undefined,
   lengthBeats: number,
-  needBeats: number,
+  visibleBeats: number,
   interactive: boolean,
 ): boolean {
   return interactive && storedBaseLength !== null && storedBaseLength !== undefined
-    && addsVisibleSpace(lengthBeats, needBeats);
+    && addsVisibleSpace(lengthBeats, visibleBeats);
 }
 
 // Whether a base-length write is worth sending: never null over a stored null (or no
@@ -153,52 +176,56 @@ export function shouldSendBaseLength(storedBaseLength: number | null | undefined
   return next !== null || (storedBaseLength !== null && storedBaseLength !== undefined);
 }
 
-// ── The handle uses up overhangs (step 4h6) ───────────────────────────────────
+// ── The handle uses up overhangs it covers completely (step 4h6) ─────────────
 // A handle release that stores a base length is a deliberate choice of where the
-// section ends: every clip in it that reached past that end hangs over only by what
-// still reaches past it, and a clip it covers completely is a normal clip again.
-// Side effects (another track's longer clip, a tempo change, a bandmate's edit) never
-// use this; they only hide an overhang. A null write (Fit to Content, fit) never does.
+// section ends: a clip in it that now ends at or before that end — its whole length
+// inside the section — is a normal clip again (tail 0). A clip that still reaches past
+// the end keeps its stored tail exactly as it was: never a partial reduction, so the
+// handle only moves the section's end and dragging it back left lengthens the overhang
+// again. Side effects (another track's longer clip, a tempo change, a bandmate's edit)
+// never use this; they only hide an overhang. A null write (Fit to Content, fit) never
+// does.
 
 export type SectionEndClip = Pick<LayoutClipInput,
   'id' | 'sectionName' | 'sectionOffset' | 'duration' | 'trimStart' | 'trimEnd' | 'isFullTake' | 'tailSeconds'>;
 
-// The clips of `sectionName` (non-full-take) whose tail changes when the section ends
-// `endSeconds` after its start, with their new tail: min(stored tail, max(0, full end −
-// endSeconds)), the full end being sectionOffset + trimmed length, counted from the
-// section's start. A tail never grows; clips whose tail stays are left out. No rounding
-// beyond float arithmetic: a few milliseconds left over stay stored. The stored tail is
-// read as the layout reads it (storedTailSeconds).
+// The clips of `sectionName` (non-full-take) whose tail a section end `endSeconds`
+// after its start uses up: those with a stored tail whose full end (sectionOffset +
+// trimmed length, from the section's start) is at or before endSeconds, within the
+// layout's float tolerance (not endsPastSection) — each with its new tail, 0. Every
+// other clip keeps its tail and is left out; a clip ending even a few milliseconds past
+// the end keeps its whole tail. The stored tail is read as the layout reads it
+// (storedTailSeconds).
 export function tailsAfterSectionEnd(
-  clips: SectionEndClip[], sectionName: string, endSeconds: number,
+  clips: SectionEndClip[], sectionName: string, endSeconds: number, bpm: number | null,
 ): Map<string | number, number> {
   const changes = new Map<string | number, number>();
   if (!Number.isFinite(endSeconds)) return changes;
   for (const clip of clips) {
     if (clip.isFullTake || clip.sectionName !== sectionName) continue;
-    const tail = storedTailSeconds(clip);
-    if (tail <= 0) continue;
+    if (storedTailSeconds(clip) <= 0) continue;
     const fullEnd = (clip.sectionOffset ?? 0) + effectiveLength(clip);
-    const next = Math.min(tail, Math.max(0, fullEnd - endSeconds));
-    if (next !== tail) changes.set(clip.id, next);
+    if (!endsPastSection(fullEnd, endSeconds, bpm)) changes.set(clip.id, 0);
   }
   return changes;
 }
 
-// The section's content need (seconds from its start, as sectionContentNeeds counts
-// it) once a section end at `endSeconds` has used up its overhangs
-// (tailsAfterSectionEnd) — so the space an overhang fills doesn't count as empty.
-// undefined when the section has no non-full-take clips (it isn't on the timeline).
-export function contentNeedAfterSectionEnd(
-  clips: SectionEndClip[], sectionName: string, endSeconds: number,
-): number | undefined {
-  const tails = tailsAfterSectionEnd(clips, sectionName, endSeconds);
-  let need: number | undefined;
-  for (const clip of clips) {
-    if (clip.isFullTake || clip.sectionName !== sectionName) continue;
-    const tail = tails.get(clip.id) ?? storedTailSeconds(clip);
-    const end = (clip.sectionOffset ?? 0) + effectiveLength(clip) - tail;
-    need = need === undefined ? end : Math.max(need, end);
-  }
-  return need;
+export interface SectionEndPreview {
+  baseLength: number | null;            // what a release here stores (baseLengthForEnd)
+  tails: Map<string | number, number>;  // clips whose tail a release here uses up (new tail 0)
+}
+
+// What a section end at `endBeat` (a handle drag's picked stop) does, as the server
+// will save it: the base length (null at the minimum = fit) and the overhangs it uses
+// up (tailsAfterSectionEnd at base length × seconds per beat; none for null — fit never
+// touches tails). The handle's live preview and its optimistic update on release come
+// from this; the readout measures empty space from the drawn section
+// (sectionVisibleEndBeat), as the faint gold mark does.
+export function sectionEndPreview(
+  clips: SectionEndClip[], sectionName: string, range: SectionEndRange, endBeat: number, bpm: number | null,
+): SectionEndPreview {
+  const baseLength = baseLengthForEnd(range, endBeat);
+  if (baseLength === null) return { baseLength, tails: new Map() };
+  const tails = tailsAfterSectionEnd(clips, sectionName, baseLength * secondsPerBeat(bpm), bpm);
+  return { baseLength, tails };
 }

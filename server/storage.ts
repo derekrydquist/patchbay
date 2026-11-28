@@ -898,12 +898,13 @@ export function moveSongSection(songId: string, section: string, before: string 
 // since the handle was dragged — so a stored base length always adds empty space when
 // it's written. Returns the stored value.
 // Overhangs (step 4h6): a stored base length (never NULL, so not Fit to Content, a
-// release at fit, or a value clamped to NULL) uses up overhangs in that section — every
-// non-full-take clip in it on an active track (songLayoutInput's clips) gets tail =
-// min(its stored tail, max(0, full end − the new end)), all from the section's start
-// (shared tailsAfterSectionEnd); only changed rows are written. The clamp above reads
-// the content need BEFORE the tails change, so a deliberate length is kept even when it
-// only partly covers an overhang. No clip moves.
+// release at fit, or a value clamped to NULL) uses up the overhangs it covers
+// completely — every non-full-take clip in that section on an active track
+// (songLayoutInput's clips) whose full end is at or before the new end, within the
+// layout's float tolerance, gets tail 0 (shared tailsAfterSectionEnd); a clip still
+// reaching past the end keeps its whole tail, and only changed rows are written. The
+// clamp above reads the content need BEFORE the tails change, as it always has. No clip
+// moves.
 export function setSongSectionBaseLength(songId: string, sectionName: string, baseLength: number | null): number | null {
   if (!isValidBaseLength(baseLength)) {
     throw new SectionBaseLengthError("baseLength must be null or a whole number of beats from 1 to 4096");
@@ -918,7 +919,7 @@ export function setSongSectionBaseLength(songId: string, sectionName: string, ba
     sqlite.prepare("UPDATE song_sections SET base_length = ? WHERE song_id = ? AND section_name = ?")
       .run(stored, songId, sectionName);
     if (stored !== null) {
-      const tails = tailsAfterSectionEnd(input.clips, sectionName, stored * secondsPerBeat(input.bpm));
+      const tails = tailsAfterSectionEnd(input.clips, sectionName, stored * secondsPerBeat(input.bpm), input.bpm);
       const updateTail = sqlite.prepare("UPDATE timeline_clips SET tail_seconds = ? WHERE id = ?");
       for (const [id, tail] of Array.from(tails)) updateTail.run(tail, id);
     }

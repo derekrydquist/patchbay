@@ -65,6 +65,11 @@ export interface LayoutSection {
   startBeat: number;   // integer, 0-based from song time 0
   startBar: number;    // 1-based bar the section starts in
   contentNeed: number; // seconds the section's clips need (before rounding)
+  // Seconds from the section's start to the furthest full end (offset + trimmed length,
+  // stored tails included) of its clips: where its visible content ends, since an
+  // overhanging clip fills its section right to the end. Only the space after this is
+  // empty (visibleContentBeats in sectionBaseLength.ts).
+  fullContentEnd: number;
   baseLength: number | null; // whole beats, as stored; null = fit to content
 }
 
@@ -163,6 +168,21 @@ export function sectionContentNeeds(
   return needs;
 }
 
+// The furthest full end per section (seconds from its start): sectionContentNeeds with
+// stored tails counted, so an overhanging clip reaches its full end. Same keys as
+// sectionContentNeeds.
+export function sectionFullContentEnds(
+  clips: Pick<LayoutClipInput, 'sectionName' | 'sectionOffset' | 'duration' | 'trimStart' | 'trimEnd' | 'isFullTake'>[],
+): Map<string, number> {
+  const ends = new Map<string, number>();
+  for (const clip of clips) {
+    if (clip.isFullTake || !clip.sectionName) continue;
+    const end = (clip.sectionOffset ?? 0) + effectiveLength(clip);
+    ends.set(clip.sectionName, Math.max(ends.get(clip.sectionName) ?? 0, end));
+  }
+  return ends;
+}
+
 // The fewest whole beats a section on the timeline can be: its content need (seconds,
 // sectionContentNeeds) rounded up to the next beat, and at least one beat — even for a
 // section whose clips all end at or before its start (only pickups). The layout and the
@@ -207,6 +227,7 @@ export function layoutTimeline({ sections, clips, bpm, timeSignature }: Timeline
 
   // Content need per section, across every track.
   const contentNeed = sectionContentNeeds(clips);
+  const fullContentEnd = sectionFullContentEnds(clips);
 
   // Display order: rows by sort_order (name breaks ties), then orphans by name.
   const rowsByName = new Map(sections.map((s) => [s.name, s]));
@@ -233,6 +254,7 @@ export function layoutTimeline({ sections, clips, bpm, timeSignature }: Timeline
       startBeat,
       startBar: Math.floor(startBeat / beatsPerBar) + 1,
       contentNeed: need,
+      fullContentEnd: Math.max(need, fullContentEnd.get(name) ?? 0),
       baseLength,
     });
     startBeat += lengthBeats;

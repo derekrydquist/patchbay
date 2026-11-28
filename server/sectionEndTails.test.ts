@@ -1,7 +1,8 @@
 // Step 4h6: the section-end handle uses up overhangs. A stored base length
 // (PUT /api/songs/:songId/sections/base-length with a number that isn't clamped to
-// NULL) sets every non-full-take clip in that section on an active track to tail =
-// min(stored tail, max(0, full end − the new end)); a null write (Fit to Content, a
+// NULL) sets tail 0 on every non-full-take clip in that section on an active track
+// whose full end is at or before the new end; a clip still reaching past it keeps its
+// whole tail (never a partial reduction). A null write (Fit to Content, a
 // release at fit) never touches tails, and the "store NULL at or below the content
 // need" check reads the need before the tails change. Runs the real routes over HTTP
 // with a stub session against a throwaway SQLite file with patchbay.db's schema only
@@ -119,23 +120,36 @@ describe.skipIf(!fs.existsSync(SOURCE))('the section-end handle uses up overhang
     expect(sectionEnd('Intro')).toBeCloseTo(8);
   });
 
-  it('partly covered: the rest still hangs over, and the base length is kept (the check reads the need before)', async () => {
+  it('partly covered: the whole tail stays, and the handle can go back to the original end', async () => {
     seedOverhang();
-    expect(await put('Intro', 10)).toBe(200); // 5 s
-    expect(tail('x')).toBeCloseTo(1);
-    // After the write the content need is exactly 10 beats, but the deliberate length stays.
+    expect(await put('Intro', 10)).toBe(200); // 5 s: x (to 6) still hangs 1 s past
+    expect(tail('x')).toBe(2);
     expect(storedBase('Intro')).toBe(10);
     expect(sectionEnd('Intro')).toBeCloseTo(5);
     expect(layout().clipEnds.get('x')).toBeCloseTo(6);
+    // Back to the original end (fit): the overhang is 2 s again.
+    expect(await put('Intro', null)).toBe(200);
+    expect(sectionEnd('Intro')).toBeCloseTo(4);
+    expect(tail('x')).toBe(2);
   });
 
-  it('already cut by a later clip: only the stored tail shrinks, the cut follows the layout', async () => {
+  it('exactly at the clip\'s full end counts as covered', async () => {
+    seedOverhang();
+    expect(await put('Intro', 12)).toBe(200); // 6 s = x's full end
+    expect(tail('x')).toBe(0);
+    expect(storedBase('Intro')).toBe(12);
+  });
+
+  it('already cut by a later clip: the tail stays until the end covers the full clip', async () => {
     seedOverhang();
     add('n', { section: 'Verse', offset: 0.5, duration: 1 }); // drawn at 4.5: cuts x by 1.5
     expect(tailCut('x')).toBeCloseTo(1.5);
     expect(await put('Intro', 9)).toBe(200); // 4.5 s
-    expect(tail('x')).toBeCloseTo(1.5);       // full end 6 − 4.5, not the drawn 1
+    expect(tail('x')).toBe(2);
     expect(tailCut('x')).toBeCloseTo(1);      // n now drawn at 5
+    expect(await put('Intro', 12)).toBe(200); // 6 s: the full clip
+    expect(tail('x')).toBe(0);
+    expect(tailCut('x')).toBe(0);
   });
 
   it('a stale hidden tail on a clip that isn\'t last is cleared', async () => {
@@ -146,14 +160,16 @@ describe.skipIf(!fs.existsSync(SOURCE))('the section-end handle uses up overhang
     expect(tail('x')).toBe(0);
   });
 
-  it('another track\'s longer clip: the hidden part of the overhang is used up too', async () => {
+  it('another track\'s longer clip: the tail stays until the end covers the full clip', async () => {
     seedOverhang();
     add('b', { track: 'bass', section: 'Intro', offset: 0, duration: 5 }); // Intro needs 5 s
     expect(sectionEnd('Intro')).toBeCloseTo(5);
     expect(await put('Intro', 11)).toBe(200); // 5.5 s
-    expect(tail('x')).toBeCloseTo(0.5);
-    expect(tail('b')).toBe(0);
+    expect(tail('x')).toBe(2);
     expect(storedBase('Intro')).toBe(11);
+    expect(await put('Intro', 12)).toBe(200); // 6 s
+    expect(tail('x')).toBe(0);
+    expect(tail('b')).toBe(0);
   });
 
   it('a legacy full take is untouched', async () => {
@@ -192,20 +208,21 @@ describe.skipIf(!fs.existsSync(SOURCE))('the section-end handle uses up overhang
     expect(tail('x')).toBe(2);
   });
 
-  it('a few milliseconds left over stay stored (no rounding)', async () => {
+  it('a clip ending a few milliseconds past the new end keeps its whole tail', async () => {
     add('x', { section: 'Intro', offset: 0, duration: 6.003, tail: 2.003 }); // full end 6.003
     expect(await put('Intro', 12)).toBe(200); // 6 s
-    expect(tail('x')).toBeGreaterThan(0);
-    expect(tail('x')).toBeCloseTo(0.003, 6);
+    expect(tail('x')).toBeCloseTo(2.003, 9);
     expect(sectionEnd('Intro')).toBeCloseTo(6); // not a beat longer
   });
 
   it('a tempo other than 120: the new end is base length × seconds per beat', async () => {
     raw.prepare("UPDATE songs SET bpm = 90 WHERE id = 's1'").run(); // 2/3 s a beat
-    seedOverhang(); // Intro needs 4 s = 6 beats
-    expect(await put('Intro', 8)).toBe(200); // 16/3 s
-    expect(tail('x')).toBeCloseTo(6 - 16 / 3, 9);
+    seedOverhang(); // Intro needs 4 s = 6 beats; x's full end 6 s = 9 beats
+    expect(await put('Intro', 8)).toBe(200); // 16/3 s: short of 6
+    expect(tail('x')).toBe(2);
     expect(sectionEnd('Intro')).toBeCloseTo(16 / 3);
+    expect(await put('Intro', 9)).toBe(200); // 9 × 2/3 = 6 s, within float tolerance
+    expect(tail('x')).toBe(0);
   });
 
   it('400 and 409 write nothing, tails included', async () => {

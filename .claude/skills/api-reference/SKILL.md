@@ -192,7 +192,11 @@ PUT    /api/songs/:songId/sections/base-length — body { section, baseLength };
                                            beats 1–4096 or null (fit to content); stored as NULL when
                                            at or below the content need (setSongSectionBaseLength);
                                            400 for a bad body or no song_sections row; 409 when the
-                                           section has no timeline clips. No clip is written. Logs
+                                           section has no timeline clips. A stored number (never
+                                           null or a value clamped to NULL) sets tail_seconds
+                                           to 0, in the same transaction, on each clip in the
+                                           section whose full end it reaches (tailsAfterSectionEnd);
+                                           clips still hanging over keep their tail. Logs
                                            sort-only section-length-changed. Returns the song's
                                            song_sections rows
 

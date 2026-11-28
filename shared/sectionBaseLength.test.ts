@@ -4,8 +4,10 @@ import {
   MAX_SECTION_BASE_BEATS, isValidBaseLength, parseSectionBaseLengthBody,
   sectionEndRange, nearestSectionEndStop, baseLengthForEnd, formatBarsAndBeats, sectionEndReadout, sectionEndRelease,
   addsVisibleSpace, canFitToContent, shouldSendBaseLength,
-  tailsAfterSectionEnd, contentNeedAfterSectionEnd, type SectionEndClip,
+  tailsAfterSectionEnd, sectionEndPreview, visibleContentBeats, sectionVisibleEndBeat,
+  type SectionEndClip,
 } from './sectionBaseLength';
+import { layoutTimeline } from './timelineLayout';
 
 describe('parseSectionBaseLengthBody', () => {
   it('accepts null and whole beats from 1 to 4096', () => {
@@ -191,81 +193,199 @@ describe('shouldSendBaseLength', () => {
   });
 });
 
-// Step 4h6: a stored base length uses up the overhangs it covers.
+// Step 4h6: a stored base length uses up only the overhangs it covers completely.
+const clip = (id: string, c: Partial<SectionEndClip>): SectionEndClip => ({
+  id, sectionName: 'Intro', sectionOffset: 0, duration: 6, trimStart: 0, trimEnd: null, isFullTake: false, tailSeconds: 0, ...c,
+});
+
 describe('tailsAfterSectionEnd', () => {
-  const clip = (id: string, c: Partial<SectionEndClip>): SectionEndClip => ({
-    id, sectionName: 'Intro', sectionOffset: 0, duration: 6, trimStart: 0, trimEnd: null, isFullTake: false, tailSeconds: 0, ...c,
+  const x = clip('x', { tailSeconds: 2 }); // full end 6, in-section end 4
+
+  it('covered completely (at or past the full end) → 0', () => {
+    expect(tailsAfterSectionEnd([x], 'Intro', 8, 120)).toEqual(new Map([['x', 0]]));
+    expect(tailsAfterSectionEnd([x], 'Intro', 6, 120)).toEqual(new Map([['x', 0]]));
   });
 
-  it('fully covered → 0; partly covered → what still reaches past the end', () => {
-    const x = clip('x', { tailSeconds: 2 }); // full end 6
-    expect(tailsAfterSectionEnd([x], 'Intro', 8)).toEqual(new Map([['x', 0]]));
-    expect(tailsAfterSectionEnd([x], 'Intro', 6)).toEqual(new Map([['x', 0]]));
-    expect(tailsAfterSectionEnd([x], 'Intro', 5).get('x')).toBeCloseTo(1);
+  it('partly covered → the whole tail stays (never a partial reduction)', () => {
+    expect(tailsAfterSectionEnd([x], 'Intro', 5, 120).size).toBe(0);
+    expect(tailsAfterSectionEnd([x], 'Intro', 4, 120).size).toBe(0);
   });
 
-  it('a tail never grows: an end before the in-section end leaves it alone', () => {
-    const x = clip('x', { tailSeconds: 2 }); // in-section end 4
-    expect(tailsAfterSectionEnd([x], 'Intro', 4).size).toBe(0);
-    expect(tailsAfterSectionEnd([x], 'Intro', 3).size).toBe(0);
+  it('a few milliseconds past keeps the whole tail; float noise counts as covered', () => {
+    expect(tailsAfterSectionEnd([clip('x', { duration: 6.003, tailSeconds: 2.003 })], 'Intro', 6, 120).size).toBe(0);
+    expect(tailsAfterSectionEnd([clip('x', { duration: 6 + 1e-9, tailSeconds: 2 })], 'Intro', 6, 120).get('x')).toBe(0);
+  });
+
+  it('the float tolerance follows the tempo: 9 beats at 90 bpm cover a 6 s clip', () => {
+    expect(tailsAfterSectionEnd([x], 'Intro', 9 * (60 / 90), 90).get('x')).toBe(0);
   });
 
   it('uses the trimmed length and the offset', () => {
-    const x = clip('x', { sectionOffset: 1, duration: 10, trimStart: 2, trimEnd: 7, tailSeconds: 2 }); // full end 6
-    expect(tailsAfterSectionEnd([x], 'Intro', 5.5).get('x')).toBeCloseTo(0.5);
+    const t = clip('t', { sectionOffset: 1, duration: 10, trimStart: 2, trimEnd: 7, tailSeconds: 2 }); // full end 6
+    expect(tailsAfterSectionEnd([t], 'Intro', 5.5, 120).size).toBe(0);
+    expect(tailsAfterSectionEnd([t], 'Intro', 6, 120).get('t')).toBe(0);
   });
 
   it('only changed clips are returned; other sections, full takes and tail-less clips are skipped', () => {
     const changes = tailsAfterSectionEnd([
-      clip('x', { tailSeconds: 2 }),
+      x,
       clip('none', { duration: 3 }),
       clip('ft', { isFullTake: true, tailSeconds: 2 }),
       clip('verse', { sectionName: 'Verse', tailSeconds: 2 }),
-    ], 'Intro', 10);
+    ], 'Intro', 10, 120);
     expect(Array.from(changes.keys())).toEqual(['x']);
   });
 
   it('a stale hidden tail on a clip that isn\'t last is cleared', () => {
-    expect(tailsAfterSectionEnd([clip('h', { duration: 2, tailSeconds: 1 })], 'Intro', 5).get('h')).toBe(0);
+    expect(tailsAfterSectionEnd([clip('h', { duration: 2, tailSeconds: 1 })], 'Intro', 5, 120).get('h')).toBe(0);
   });
 
-  it('a stored tail is read as the layout reads it (bad values = 0, capped at the trimmed length)', () => {
-    expect(tailsAfterSectionEnd([clip('bad', { tailSeconds: -1 }), clip('nan', { tailSeconds: NaN })], 'Intro', 1).size).toBe(0);
-    // A tail longer than the clip counts as the clip's length (6): full end 6, end 2 → 4.
-    expect(tailsAfterSectionEnd([clip('big', { tailSeconds: 9 })], 'Intro', 2).get('big')).toBeCloseTo(4);
-  });
-
-  it('no rounding: a few milliseconds left over stay', () => {
-    const tail = tailsAfterSectionEnd([clip('x', { duration: 6.003, tailSeconds: 2.003 })], 'Intro', 6).get('x')!;
-    expect(tail).toBeGreaterThan(0);
-    expect(tail).toBeCloseTo(0.003, 9);
+  it('bad stored tails count as none', () => {
+    expect(tailsAfterSectionEnd([clip('bad', { tailSeconds: -1 }), clip('nan', { tailSeconds: NaN })], 'Intro', 10, 120).size).toBe(0);
   });
 
   it('a non-finite end changes nothing', () => {
-    expect(tailsAfterSectionEnd([clip('x', { tailSeconds: 2 })], 'Intro', NaN).size).toBe(0);
+    expect(tailsAfterSectionEnd([x], 'Intro', NaN, 120).size).toBe(0);
   });
 });
 
-describe('contentNeedAfterSectionEnd', () => {
-  const clip = (id: string, c: Partial<SectionEndClip>): SectionEndClip => ({
-    id, sectionName: 'Intro', sectionOffset: 0, duration: 6, trimStart: 0, trimEnd: null, isFullTake: false, tailSeconds: 0, ...c,
+// The handle's preview, and the readout, faint gold mark and Fit to Content measured on
+// the drawn section, as Timeline does it: one test for "truly empty" (after every
+// clip's full end).
+describe('sectionEndPreview and the empty-space test', () => {
+  // 120 bpm (0.5 s a beat). Intro alone, from beat 0. x is 6 s with a 2 s tail, so the
+  // content needs 4 s = 8 beats (minimum end 8) and x's full end is beat 12.
+  const x = clip('x', { tailSeconds: 2 });
+  const range = sectionEndRange(0, 8);
+
+  // The section as drawn after a handle release at endBeat (the preview's base length
+  // and used-up tails), with what the timeline shows for it.
+  const drawn = (clips: SectionEndClip[], endBeat: number) => {
+    const p = sectionEndPreview(clips, 'Intro', range, endBeat, 120);
+    const layout = layoutTimeline({
+      sections: [{ name: 'Intro', sortOrder: 0, baseLength: p.baseLength }],
+      clips: clips.map((c) => ({ ...c, trackId: 't1', start: 0, tailSeconds: p.tails.get(c.id) ?? c.tailSeconds })),
+      bpm: 120,
+      timeSignature: '4/4',
+    });
+    const sec = layout.sections[0];
+    const visible = visibleContentBeats(sec.fullContentEnd, 120);
+    return {
+      p,
+      lengthBeats: sec.lengthBeats,
+      readout: sectionEndReadout('Intro', range, endBeat, 4, sectionVisibleEndBeat(sec, 120)),
+      mark: addsVisibleSpace(sec.lengthBeats, visible),
+      fit: canFitToContent(p.baseLength, sec.lengthBeats, visible, true),
+    };
+  };
+
+  it('at the minimum (fit): base length null, no tail touched, no mark', () => {
+    const d = drawn([x], 8);
+    expect(d.p.baseLength).toBeNull();
+    expect(d.p.tails.size).toBe(0);
+    expect(d.readout).toBe('Intro · fit');
+    expect(d.mark).toBe(false);
+    expect(d.fit).toBe(false);
   });
 
-  it('space an overhang fills is content, not empty', () => {
-    const x = clip('x', { tailSeconds: 2 }); // in-section end 4, full end 6
-    expect(contentNeedAfterSectionEnd([x], 'Intro', 4)).toBeCloseTo(4);
-    expect(contentNeedAfterSectionEnd([x], 'Intro', 5)).toBeCloseTo(5);  // partly covered
-    expect(contentNeedAfterSectionEnd([x], 'Intro', 8)).toBeCloseTo(6);  // fully covered: 2 s empty
+  it('partial move (x still hangs over): tail kept, nothing empty, no mark, Fit greyed', () => {
+    const d = drawn([x], 10); // 10 beats = 5 s; x ends at 6 s
+    expect(d.p.baseLength).toBe(10);
+    expect(d.p.tails.size).toBe(0);
+    expect(d.lengthBeats).toBe(10);
+    expect(d.readout).toBe('Intro · 2 bars 2 beats');
+    expect(d.mark).toBe(false);
+    expect(d.fit).toBe(false);
   });
 
-  it('the furthest end across every clip in the section', () => {
-    const clips = [clip('x', { tailSeconds: 2 }), clip('b', { duration: 5 }), clip('ft', { isFullTake: true, duration: 20 })];
-    expect(contentNeedAfterSectionEnd(clips, 'Intro', 4)).toBeCloseTo(5);
-    expect(contentNeedAfterSectionEnd(clips, 'Intro', 5.5)).toBeCloseTo(5.5);
+  it('exactly at x\'s full end: tail 0, nothing empty, no mark', () => {
+    const d = drawn([x], 12);
+    expect(d.p.tails.get('x')).toBe(0);
+    expect(d.readout).toBe('Intro · 3 bars');
+    expect(d.mark).toBe(false);
+    expect(d.fit).toBe(false);
   });
 
-  it('undefined for a section with no non-full-take clips', () => {
-    expect(contentNeedAfterSectionEnd([clip('ft', { isFullTake: true })], 'Intro', 4)).toBeUndefined();
-    expect(contentNeedAfterSectionEnd([clip('x', {})], 'Verse', 4)).toBeUndefined();
+  it('space beyond the full end: tail 0, the mark shows and Fit clears it', () => {
+    const d = drawn([x], 16);
+    expect(d.p.tails.get('x')).toBe(0);
+    expect(d.readout).toBe('Intro · 4 bars (+1 bar empty)');
+    expect(d.mark).toBe(true);
+    expect(d.fit).toBe(true);
+  });
+
+  it('a few milliseconds past the stop: still overhanging, nothing empty, no mark', () => {
+    const d = drawn([clip('x', { duration: 6.003, tailSeconds: 2.003 })], 12);
+    expect(d.p.tails.size).toBe(0);
+    expect(d.readout).toBe('Intro · 3 bars');
+    expect(d.mark).toBe(false);
+    expect(d.fit).toBe(false);
+  });
+
+  it('two clips: empty only after the furthest full end', () => {
+    // b: 7 s with a 3 s tail (full end beat 14); a 16-beat end covers both.
+    const d = drawn([x, clip('b', { duration: 7, tailSeconds: 3 })], 16);
+    expect(d.readout).toBe('Intro · 4 bars (+2 beats empty)');
+    expect(d.mark).toBe(true);
+    // b still hangs over a 13-beat end (6.5 s < 7 s): no mark, even though x is covered.
+    const e = drawn([x, clip('b', { duration: 7, tailSeconds: 3 })], 13);
+    expect(e.p.tails.get('x')).toBe(0);
+    expect(e.p.tails.has('b')).toBe(false);
+    expect(e.mark).toBe(false);
+    expect(e.fit).toBe(false);
+  });
+
+  it('a section with no overhangs is unchanged: visible end = content need', () => {
+    const n = clip('n', { duration: 4 }); // 8 beats
+    const d = drawn([n], 12);
+    expect(d.p.tails.size).toBe(0);
+    expect(d.readout).toBe('Intro · 3 bars (+1 bar empty)');
+    expect(d.mark).toBe(true);
+    expect(d.fit).toBe(true);
+    expect(drawn([n], 8).mark).toBe(false);
+  });
+
+  it('other sections and full takes are left alone', () => {
+    const p = sectionEndPreview([x, clip('v', { sectionName: 'Verse', tailSeconds: 2 }), clip('ft', { isFullTake: true, duration: 30, tailSeconds: 2 })], 'Intro', range, 16, 120);
+    expect(Array.from(p.tails.keys())).toEqual(['x']);
+  });
+
+  it('uses the tempo: 90 bpm (2/3 s a beat)', () => {
+    // 4 s in-section = 6 beats; full end 6 s = 9 beats.
+    const r = sectionEndRange(0, 6);
+    expect(sectionEndPreview([x], 'Intro', r, 8, 90).tails.size).toBe(0);
+    expect(sectionEndPreview([x], 'Intro', r, 9, 90).tails.get('x')).toBe(0);
+    expect(visibleContentBeats(6, 90)).toBe(9);
+  });
+});
+
+describe('visibleContentBeats / sectionVisibleEndBeat', () => {
+  it('rounds the full end up to a beat, like the layout, at least one beat', () => {
+    expect(visibleContentBeats(6.2, 120)).toBe(13);
+    expect(visibleContentBeats(0, 120)).toBe(1);
+    expect(sectionVisibleEndBeat({ startBeat: 8, fullContentEnd: 6 }, 120)).toBe(20);
+  });
+  it('the layout reports the full end with tails, never below the content need', () => {
+    const layout = layoutTimeline({
+      sections: [{ name: 'Intro', sortOrder: 0, baseLength: null }],
+      clips: [
+        { ...clip('x', { tailSeconds: 2 }), trackId: 't1', start: 0 },
+        { ...clip('p', { sectionOffset: -1, duration: 2 }), trackId: 't2', start: 0 }, // a pickup ending at 1 s
+      ],
+      bpm: 120,
+      timeSignature: '4/4',
+    });
+    expect(layout.sections[0].contentNeed).toBeCloseTo(4);
+    expect(layout.sections[0].fullContentEnd).toBeCloseTo(6);
+  });
+});
+
+describe('sectionEndReadout with a filled end', () => {
+  const range = sectionEndRange(8, 6);
+  it('left out: the minimum end, as before', () => {
+    expect(sectionEndReadout('Chorus 1', range, 16, 4)).toBe('Chorus 1 · 2 bars (+2 beats empty)');
+  });
+  it('never counts empty space before the minimum end', () => {
+    expect(sectionEndReadout('Chorus 1', range, 16, 4, 10)).toBe('Chorus 1 · 2 bars (+2 beats empty)');
   });
 });

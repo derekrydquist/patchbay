@@ -1315,8 +1315,8 @@ export async function registerRoutes(
   // have added content since the drag started (setSongSectionBaseLength). 400 for a bad
   // body or a section with no row; 409 when the section has no timeline clips (it
   // isn't on the timeline any more). No clip moves; a stored length uses up the
-  // overhangs in that section (tail_seconds, setSongSectionBaseLength), a null one never
-  // touches them. Returns the song's song_sections rows, like the order route.
+  // overhangs it covers completely (tail_seconds, setSongSectionBaseLength), a null one
+  // never touches them. Returns the song's song_sections rows, like the order route.
   app.put("/api/songs/:songId/sections/base-length", requireBand, async (req, res) => {
     const songId = req.params.songId as string;
     if (!assertSongOwned(req, res, songId)) return;
