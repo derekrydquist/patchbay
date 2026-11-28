@@ -68,7 +68,19 @@ import { DawScrollbar } from './DawScrollbar';
 import { isColumnScrollElement } from '@/hooks/use-column-edge-scroll';
 import { createEdgeScroller, type EdgeScroller, SCROLL_SPEED_PX, EDGE_ZONE_PX, EDGE_ZONE_RELEASE_PX, MIN_DRAG_DISTANCE_PX } from '@/lib/edge-scroller';
 import { MediaBucket } from './MediaBucket';
-import { CheckCircle2, ArrowLeftToLine } from 'lucide-react';
+import { CheckCircle2, ArrowLeftToLine, Music2 } from 'lucide-react';
+import { INITIAL_REMOTE_TEMPO, localTempoEdit, receiveServerTempo, remoteTempoMessages, serverTempoValues, takeTempoToApply, type RemoteTempoState } from '@/lib/remote-tempo';
+
+// The polled timeline query's data: the tracks, plus the song's stored tempo and time
+// signature (undefined from an older server that didn't send them).
+type TimelinePollData = {
+  tracks: ApiTrack[];
+  bpm: number | null | undefined;
+  timeSignature: string | null | undefined;
+  /** Who made the latest tempo / time-signature change (null if none or unknown). */
+  bpmChangedBy: string | null;
+  timeSignatureChangedBy: string | null;
+};
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem } from '@/components/ui/context-menu';
 import { useReopenableContextMenu } from '@/hooks/use-reopenable-context-menu';
 import {
@@ -748,17 +760,26 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
   };
   const dropPollsInFlightRef = useRef(dropPollsInFlight);
   dropPollsInFlightRef.current = dropPollsInFlight;
-  const { data: apiTracks } = useQuery<ApiTrack[]>({
+  const { data: timelineData } = useQuery<TimelinePollData>({
     queryKey: [`/api/songs/${songId}/timeline`],
     queryFn: async () => {
       const res = await fetch(`/api/songs/${songId}/timeline`);
       if (!res.ok) throw new Error('Failed to fetch timeline');
       const body = await res.json();
-      // Response shape is { songName, tracks } — extract the array.
-      return Array.isArray(body) ? body : body.tracks;
+      // Response shape is { songName, bpm, timeSignature, tracks }. The tempo fields
+      // carry a bandmate's tempo change to this browser (see the remote tempo effects).
+      if (Array.isArray(body)) return { tracks: body, bpm: undefined, timeSignature: undefined, bpmChangedBy: null, timeSignatureChangedBy: null };
+      return {
+        tracks: body.tracks,
+        bpm: body.bpm,
+        timeSignature: body.timeSignature,
+        bpmChangedBy: typeof body.bpmChangedBy === 'string' ? body.bpmChangedBy : null,
+        timeSignatureChangedBy: typeof body.timeSignatureChangedBy === 'string' ? body.timeSignatureChangedBy : null,
+      };
     },
     refetchInterval: timelineEditBusy ? false : 3000,
   });
+  const apiTracks = timelineData?.tracks;
   useEffect(() => {
     const onTrimBusy = (e: Event) => {
       const delta = (e as CustomEvent<{ delta: 1 | -1 }>).detail.delta;
@@ -1040,6 +1061,9 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
   // Null bpm / missing time signature fall back to 120 and '4/4' — display only, nothing is
   // written back. Transport applies the same fallbacks so both always agree.
   const songTempoSeededForRef = useRef<string | null>(null);
+  // The song the tempo was seeded for, as state: a bandmate's tempo change waits for it
+  // (there's nothing to compare with before the seed).
+  const [tempoSeededFor, setTempoSeededFor] = useState<string | null>(null);
   useEffect(() => {
     if (!songInfo || songTempoSeededForRef.current === songId) return;
     songTempoSeededForRef.current = songId;
@@ -1047,7 +1071,59 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
     bpmRef.current = seededBpm;
     setBpm(seededBpm);
     setTimeSignature(songInfo.timeSignature || '4/4');
+    setTempoSeededFor(songId);
   }, [songInfo, songId]);
+
+  // A bandmate's tempo / time-signature change (client/src/lib/remote-tempo.ts). Every
+  // timeline poll carries the stored values; a value is picked up only when it differs
+  // from the last server value seen (so a poll that left before this browser's own
+  // save landed can't undo the edit), waits while playing, while the tempo box has
+  // focus or while an edit holds the polls (held polls deliver nothing anyway), and is
+  // then applied through the same events as a local edit, so Transport follows.
+  const remoteTempoRef = useRef<RemoteTempoState>(INITIAL_REMOTE_TEMPO);
+  const [tempoTyping, setTempoTyping] = useState(false);
+  useEffect(() => {
+    const onFocus = (e: Event) => setTempoTyping(!!(e as CustomEvent<{ focused: boolean }>).detail.focused);
+    window.addEventListener('tempo-input-focus', onFocus);
+    return () => window.removeEventListener('tempo-input-focus', onFocus);
+  }, []);
+  useEffect(() => { remoteTempoRef.current = INITIAL_REMOTE_TEMPO; }, [songId]);
+  useEffect(() => {
+    if (!timelineData || timelineData.bpm === undefined) return;
+    remoteTempoRef.current = receiveServerTempo(
+      remoteTempoRef.current,
+      serverTempoValues(timelineData.bpm, timelineData.timeSignature),
+      { bpm: timelineData.bpmChangedBy, timeSignature: timelineData.timeSignatureChangedBy },
+    );
+  }, [timelineData]);
+  useEffect(() => {
+    const { state, apply, by } = takeTempoToApply(remoteTempoRef.current, { bpm, timeSignature }, {
+      ready: tempoSeededFor === songId,
+      playing: isPlaying,
+      typing: tempoTyping,
+      editing: timelineEditBusy,
+    });
+    remoteTempoRef.current = state;
+    const messages = remoteTempoMessages(apply, by);
+    if (messages.length === 0) return;
+    if (apply.bpm !== undefined) {
+      bpmRef.current = apply.bpm;
+      window.dispatchEvent(new CustomEvent('update-bpm', { detail: { bpm: apply.bpm, source: 'remote' } }));
+    }
+    if (apply.timeSignature !== undefined) {
+      window.dispatchEvent(new CustomEvent('update-time-signature', { detail: { timeSignature: apply.timeSignature, source: 'remote' } }));
+    }
+    // So a remount (Arrangement ↔ Production) seeds from the new values.
+    queryClient.setQueryData<Record<string, unknown>>(['song', songId], (old) => old ? { ...old, ...apply } : old);
+    toast({
+      className: 'border-primary/50 bg-[#161410] shadow-[0_0_24px_rgba(234,179,8,0.25)]',
+      title: (
+        <span className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.2em] text-primary">
+          <Music2 size={14} /> {messages.join(' · ')}
+        </span>
+      ),
+    });
+  }, [timelineData, isPlaying, tempoTyping, timelineEditBusy, tempoSeededFor, songId, bpm, timeSignature, queryClient, toast]);
   // Captured at first render; compared against when tracks first arrive to detect slow loads.
   const mountTimeRef = useRef(performance.now());
   // Stable refs for mutable values needed inside zero-dep useEffect handlers (stale closure safety).
@@ -1202,8 +1278,16 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
     };
   }, []);
 
+  // detail.source: 'remote' (a bandmate's change applied below), 'seed' (Transport's
+  // once-per-song seed), 'rollback' (Transport undoing a failed save); none = an edit
+  // made in this browser, which wins over a bandmate's change still waiting.
   useEffect(() => {
-    const handleBpmUpdated = (e: any) => setBpm(e.detail.bpm);
+    const handleBpmUpdated = (e: any) => {
+      if (!e.detail.source) {
+        remoteTempoRef.current = localTempoEdit(remoteTempoRef.current, 'bpm');
+      }
+      setBpm(e.detail.bpm);
+    };
     window.addEventListener('update-bpm', handleBpmUpdated);
     return () => window.removeEventListener('update-bpm', handleBpmUpdated);
   }, []);
@@ -1244,7 +1328,12 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
   }, []);
 
   useEffect(() => {
-    const handleTimeSignatureUpdated = (e: any) => setTimeSignature(e.detail.timeSignature);
+    const handleTimeSignatureUpdated = (e: any) => {
+      if (!e.detail.source) {
+        remoteTempoRef.current = localTempoEdit(remoteTempoRef.current, 'timeSignature');
+      }
+      setTimeSignature(e.detail.timeSignature);
+    };
     window.addEventListener('update-time-signature', handleTimeSignatureUpdated);
     return () => window.removeEventListener('update-time-signature', handleTimeSignatureUpdated);
   }, []);
@@ -2340,6 +2429,12 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
     const id = String(event.active.id);
     if (!id.startsWith('sec||')) return;
     const name = id.slice(5);
+    // Hold both polls for the drag (and drop a response already on its way), like every
+    // other drag: a bandmate's change — a tempo change resizes every section — must not
+    // land under the ghost. Released in endSectionDrag; the reorder's own save then
+    // pauses the section poll (sectionOrderSaving).
+    takeClipDragHold()();
+    holdPollsForClipDrag();
     draggedSectionRef.current = name;
     setActiveSectionName(name);
     const origin = getEventCoordinates(event.activatorEvent) ?? { x: 0, y: 0 };
@@ -2382,6 +2477,7 @@ export function Timeline({ songId, modeTabs }: { songId: string; modeTabs?: Reac
     headerDropRef.current = null;
     setHeaderDrop(null);
     setActiveSectionName(null);
+    takeClipDragHold()();
   };
 
   // A section reorder only changes song_sections.sort_order (the arrangement order):

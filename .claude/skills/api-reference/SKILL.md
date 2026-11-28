@@ -45,7 +45,10 @@ POST   /api/songs                        — create a song; body: { name, bpm?, 
                                            song has no instrument tracks or sections bootstrapped;
                                            always logs a `song-created` or `idea-created` activity
                                            event with the session-resolved username
-PATCH  /api/songs/:id                    — partial update of song metadata
+PATCH  /api/songs/:id                    — partial update of song metadata; 400 for a bpm that isn't a whole
+                                           number from 20 to 300 (null is allowed); logs a sort-only
+                                           `tempo-changed` / `time-signature-changed` row (session author)
+                                           only when that value actually changes
 DELETE /api/songs/:id                    — delete a song or Idea and all associated data; logs song-deleted/idea-deleted in the same transaction
 
 PATCH  /api/songs/:id/lyrics             — body: { lyrics: string }; 400 if not a string;
@@ -74,7 +77,11 @@ GET    /api/activity                     — aggregated activity feed across all
                                            Activity Feed architecture section
 GET    /api/songs/:songId/activity       — same as /api/activity but filtered to one song
 
-GET    /api/songs/:id/timeline           — get instrument tracks with their placed timeline clips
+GET    /api/songs/:id/timeline           — get instrument tracks with their placed timeline clips;
+                                           response { songName, bpm, timeSignature, bpmChangedBy,
+                                           timeSignatureChangedBy, tracks } — bpm null when unset; the two
+                                           *ChangedBy are the author of the latest tempo-changed /
+                                           time-signature-changed row, null if none
                                            auto-bootstraps the default song + tracks if missing
 POST   /api/tracks/:trackId/clips        — place a clip on the timeline; body: InsertTimelineClip;
                                            auto-sets isFinal: true if a final bucket clip already

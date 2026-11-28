@@ -289,6 +289,7 @@ export interface ActivityEvent {
       // last audited 2026-08-12:
       | 'song-deleted' | 'idea-deleted' | 'track-restored' | 'volume-changed' | 'pan-changed'
       | 'section-restored' | 'section-hidden' | 'timeline-reordered' | 'section-length-changed'
+      | 'tempo-changed' | 'time-signature-changed'
       | 'clip-trim-adjusted'
       | 'clip-trim-applied-to-instances' | 'timeline-cleared' | 'idea-hidden'
       | 'idea-restored' | 'clip-metadata-edited' | 'clip-removed' | 'file-uploaded'
@@ -858,6 +859,27 @@ export interface SongSectionRow { name: string; sortOrder: number; baseLength: n
 // A song's song_sections rows in timeline order. Rows with a NULL sort_order go last,
 // by name, and are numbered on from the song's highest sort_order — so callers never
 // see NULL. Read-only: the numbers given to NULL rows are not written back.
+// A song's stored tempo and time signature, for PATCH /api/songs/:id to tell a real
+// change from a resend of the same value.
+export function getSongTempo(songId: string): { bpm: number | null; timeSignature: string } | undefined {
+  return db.select({ bpm: songs.bpm, timeSignature: songs.timeSignature })
+    .from(songs).where(eq(songs.id, songId)).get();
+}
+
+// Who made the song's latest tempo change and latest time-signature change, from the
+// sort-only tempo-changed / time-signature-changed activity rows; null when there is
+// none (or the row has no author). The timeline poll carries these so the bandmate
+// toast can name them.
+export function latestTempoAuthors(songId: string): { bpmChangedBy: string | null; timeSignatureChangedBy: string | null } {
+  const latest = (type: string) => db.select({ author: activityLog.author })
+    .from(activityLog)
+    .where(and(eq(activityLog.songId, songId), eq(activityLog.type, type)))
+    .orderBy(desc(activityLog.timestamp))
+    .limit(1)
+    .get()?.author ?? null;
+  return { bpmChangedBy: latest('tempo-changed'), timeSignatureChangedBy: latest('time-signature-changed') };
+}
+
 export function getSongSections(songId: string): SongSectionRow[] {
   const rows = sqlite.prepare(`
     SELECT section_name AS name, sort_order AS sortOrder, base_length AS baseLength
@@ -2911,6 +2933,10 @@ export class SQLiteStorage implements IStorage {
       'clip-trim-adjusted',
       'timeline-reordered',
       'section-length-changed',
+      // A tempo / time-signature change: the timeline poll names its author in the
+      // bandmate toast (latestTempoAuthors); not a feed row.
+      'tempo-changed',
+      'time-signature-changed',
       'clip-metadata-edited',
       'clip-comment-edited',
       'clip-comment-deleted',

@@ -18,7 +18,7 @@ import { z } from "zod";
 import { parseBuffer } from "music-metadata";
 import { eq, and, ne, count, asc, desc, gte, max, min, inArray, isNull, not } from "drizzle-orm";
 import { db, sqlite } from "./db";
-import { storage, DEFAULT_INSTRUMENTS, DEFAULT_SECTIONS, insertProductionTaskForSection, ensureSongSection, getSongSections, computeSongLayout, songPickupLeftLimit, sectionAppendOffset, writeTimelineClipTrim, applyTrimToInstances, updateTimelineClipKeepingSpot, moveSongSection, setSongSectionBaseLength, SectionBaseLengthError, SectionBaseLengthNotOnTimelineError, insertTimelineClipPlaced, insertTimelineClipWithPushes, PushedClipError, SectionNotOnTimelineError, setTimelineClipOffsets, sectionPlacementClips, TimelineOverlapError, PickupLimitError, TailLimitError, withTailCutCheck, TrimValidationError, ReplaceTooShortError, LooseFileNotFoundError, ClipNotLooseableError, ClipNotDeletableError, othersCommentTimestamp, taskSectionHiddenSql, DEMO_BAND_ID, DEMO_GUEST_ID } from "./storage";
+import { storage, DEFAULT_INSTRUMENTS, DEFAULT_SECTIONS, insertProductionTaskForSection, ensureSongSection, getSongSections, getSongTempo, latestTempoAuthors, computeSongLayout, songPickupLeftLimit, sectionAppendOffset, writeTimelineClipTrim, applyTrimToInstances, updateTimelineClipKeepingSpot, moveSongSection, setSongSectionBaseLength, SectionBaseLengthError, SectionBaseLengthNotOnTimelineError, insertTimelineClipPlaced, insertTimelineClipWithPushes, PushedClipError, SectionNotOnTimelineError, setTimelineClipOffsets, sectionPlacementClips, TimelineOverlapError, PickupLimitError, TailLimitError, withTailCutCheck, TrimValidationError, ReplaceTooShortError, LooseFileNotFoundError, ClipNotLooseableError, ClipNotDeletableError, othersCommentTimestamp, taskSectionHiddenSql, DEMO_BAND_ID, DEMO_GUEST_ID } from "./storage";
 import { SectionMoveError, type SectionPlacementHint } from "@shared/sectionOrder";
 import { parseSectionBaseLengthBody } from "@shared/sectionBaseLength";
 import { findOverlap, toPlacementClip, pickupOffsetError } from "@shared/timelinePlacement";
@@ -61,6 +61,9 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 const updateSongBody = insertSongSchema.partial();
+// PATCH /api/songs/:id's tempo limits (Transport clamps its tempo box to the same).
+const SONG_BPM_MIN = 20;
+const SONG_BPM_MAX = 300;
 
 // The user-editable subset of a loose file's metadata (ClipInfoWindow's Musical
 // Intelligence + Meta Tags). .strict() rejects every other key with a 400.
@@ -956,8 +959,44 @@ export async function registerRoutes(
     if (!parsed.success) {
       return res.status(400).json({ message: parsed.error.issues[0].message });
     }
+    // Same limits as Transport's tempo box. Null (no stored tempo) is still allowed.
+    const bpm = parsed.data.bpm;
+    if (bpm != null && (!Number.isInteger(bpm) || bpm < SONG_BPM_MIN || bpm > SONG_BPM_MAX)) {
+      return res.status(400).json({ message: `Tempo must be a whole number from ${SONG_BPM_MIN} to ${SONG_BPM_MAX} BPM.` });
+    }
+    const before = getSongTempo(id);
     const song = await storage.updateSong(id, parsed.data);
     if (!song) return res.status(404).json({ message: "Song not found" });
+
+    // Sort-only rows (never in the feed) for a real tempo / time-signature change; the
+    // timeline poll reads their author for the bandmate toast. A resend of the same
+    // value writes nothing.
+    const tempoChanged = parsed.data.bpm !== undefined && before?.bpm !== song.bpm;
+    const timeSignatureChanged = parsed.data.timeSignature !== undefined && before?.timeSignature !== song.timeSignature;
+    if (tempoChanged || timeSignatureChanged) {
+      const actor = (await sessionUsername(req)) ?? 'Someone';
+      const now = Date.now();
+      if (tempoChanged) {
+        await storage.logActivity({
+          id: randomUUID(),
+          songId: id,
+          type: 'tempo-changed',
+          description: `${actor} changed the tempo of ${song.name} to ${song.bpm ?? 'none'}`,
+          timestamp: now,
+          author: actor,
+        }).catch(console.error);
+      }
+      if (timeSignatureChanged) {
+        await storage.logActivity({
+          id: randomUUID(),
+          songId: id,
+          type: 'time-signature-changed',
+          description: `${actor} changed the time signature of ${song.name} to ${song.timeSignature}`,
+          timestamp: now,
+          author: actor,
+        }).catch(console.error);
+      }
+    }
     res.json(song);
   });
 
@@ -1581,7 +1620,16 @@ export async function registerRoutes(
       storage.getTimelineTracks(id),
       storage.getSongById(id),
     ]);
-    res.json({ songName: song?.name ?? 'Untitled', tracks });
+    // Tempo and time signature ride on this poll so a bandmate's change reaches an
+    // open timeline (Timeline follows changes in these, not their values).
+    res.json({
+      songName: song?.name ?? 'Untitled',
+      bpm: song?.bpm ?? null,
+      timeSignature: song?.timeSignature ?? null,
+      // Who made the latest change of each (null if none), for the bandmate toast.
+      ...latestTempoAuthors(id),
+      tracks,
+    });
   });
 
   // The optional `placement` body field of the two routes that create a timeline clip:

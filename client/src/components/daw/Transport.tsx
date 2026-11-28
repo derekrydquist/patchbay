@@ -1,6 +1,8 @@
 import React from 'react';
 import { Play, Square, SkipBack, SkipForward, Repeat, Volume2, ChevronDown } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { apiRequest } from '@/lib/queryClient';
+import { useToast } from '@/hooks/use-toast';
 import { Button } from '@/components/ui/button';
 import { Slider } from '@/components/ui/slider';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -54,7 +56,7 @@ export function Transport({ songId = 'patchbay-default' }: { songId?: string }) 
       setBpmInput(String(seededBpm));
       const ts = songData.timeSignature || '4/4';
       setTimeSignature(ts);
-      window.dispatchEvent(new CustomEvent('update-time-signature', { detail: { timeSignature: ts } }));
+      window.dispatchEvent(new CustomEvent('update-time-signature', { detail: { timeSignature: ts, source: 'seed' } }));
     }
   }, [songData, songId]);
 
@@ -103,13 +105,33 @@ export function Transport({ songId = 'patchbay-default' }: { songId?: string }) 
     window.dispatchEvent(new CustomEvent('update-metronome-subdivision', { detail: { subdivision: sub } }));
   };
 
+  // Whether the tempo box has focus. Timeline holds back a bandmate's tempo change
+  // while it does ('tempo-input-focus'), and nothing overwrites what's being typed.
+  const bpmInputFocusedRef = React.useRef(false);
+  const setBpmInputFocused = (focused: boolean) => {
+    bpmInputFocusedRef.current = focused;
+    window.dispatchEvent(new CustomEvent('tempo-input-focus', { detail: { focused } }));
+  };
+  React.useEffect(() => () => {
+    // Unmounting with the box focused must not leave Timeline waiting forever.
+    if (bpmInputFocusedRef.current) window.dispatchEvent(new CustomEvent('tempo-input-focus', { detail: { focused: false } }));
+  }, []);
+
+  // update-bpm / update-time-signature: this browser's own edits, a rollback, or a
+  // bandmate's change that Timeline applies (source 'remote').
   React.useEffect(() => {
     const handleUpdateBpm = (e: any) => {
       setBpm(e.detail.bpm);
-      setBpmInput(e.detail.bpm.toString());
+      if (!bpmInputFocusedRef.current) setBpmInput(e.detail.bpm.toString());
     };
     window.addEventListener('update-bpm', handleUpdateBpm);
     return () => window.removeEventListener('update-bpm', handleUpdateBpm);
+  }, []);
+
+  React.useEffect(() => {
+    const handleUpdateTimeSignature = (e: any) => setTimeSignature(e.detail.timeSignature);
+    window.addEventListener('update-time-signature', handleUpdateTimeSignature);
+    return () => window.removeEventListener('update-time-signature', handleUpdateTimeSignature);
   }, []);
 
   React.useEffect(() => {
@@ -128,6 +150,32 @@ export function Transport({ songId = 'patchbay-default' }: { songId?: string }) 
     localStorage.setItem(`patchbay-loop-${songId}`, String(isLooping));
   }, [isLooping, songId]);
 
+  // Saves one song field (tempo or time signature). On success the ['song', songId]
+  // cache takes the new value, so a remount seeds from it. On failure the value goes
+  // back to what it was — unless a later save of the same field has started since —
+  // with a destructive toast.
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+  const saveSeqRef = React.useRef({ bpm: 0, timeSignature: 0 });
+  const saveSongField = <K extends 'bpm' | 'timeSignature'>(
+    field: K,
+    value: K extends 'bpm' ? number : string,
+    rollback: () => void,
+    failTitle: string,
+  ) => {
+    const seq = ++saveSeqRef.current[field];
+    apiRequest('PATCH', `/api/songs/${songId}`, { [field]: value })
+      .then(() => {
+        queryClient.setQueryData<Record<string, unknown>>(['song', songId], (old) => old ? { ...old, [field]: value } : old);
+      })
+      .catch((err: Error) => {
+        console.error(`Failed to save ${field}:`, err);
+        if (saveSeqRef.current[field] !== seq) return;
+        rollback();
+        toast({ title: failTitle, description: err.message, variant: 'destructive' });
+      });
+  };
+
   const commitBpm = () => {
     let newBpm = parseInt(bpmInput);
     if (isNaN(newBpm)) {
@@ -136,24 +184,26 @@ export function Transport({ songId = 'patchbay-default' }: { songId?: string }) 
     }
     if (newBpm < 20) newBpm = 20;
     if (newBpm > 300) newBpm = 300;
-    setBpm(newBpm);
     setBpmInput(String(newBpm));
+    // Unchanged (e.g. focus then blur): nothing to save, and a bandmate's change waiting
+    // on the box's focus is applied rather than overwritten.
+    if (newBpm === bpm) return;
+    const previous = bpm ?? DEFAULT_BPM;
+    setBpm(newBpm);
     window.dispatchEvent(new CustomEvent('update-bpm', { detail: { bpm: newBpm } }));
-    fetch(`/api/songs/${songId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bpm: newBpm }),
-    }).catch((err) => console.error('Failed to persist BPM:', err));
+    saveSongField('bpm', newBpm, () => {
+      window.dispatchEvent(new CustomEvent('update-bpm', { detail: { bpm: previous, source: 'rollback' } }));
+    }, "Couldn't save the tempo");
   };
 
   const commitTimeSignature = (ts: string) => {
+    if (ts === timeSignature) return;
+    const previous = timeSignature ?? '4/4';
     setTimeSignature(ts);
     window.dispatchEvent(new CustomEvent('update-time-signature', { detail: { timeSignature: ts } }));
-    fetch(`/api/songs/${songId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ timeSignature: ts }),
-    }).catch((err) => console.error('Failed to persist time signature:', err));
+    saveSongField('timeSignature', ts, () => {
+      window.dispatchEvent(new CustomEvent('update-time-signature', { detail: { timeSignature: previous, source: 'rollback' } }));
+    }, "Couldn't save the time signature");
   };
 
   const handleBpmKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -241,7 +291,8 @@ export function Transport({ songId = 'patchbay-default' }: { songId?: string }) 
             type="text"
             value={bpmInput}
             onChange={(e) => setBpmInput(e.target.value)}
-            onBlur={commitBpm}
+            onFocus={() => setBpmInputFocused(true)}
+            onBlur={() => { commitBpm(); setBpmInputFocused(false); }}
             onKeyDown={handleBpmKeyDown}
             disabled={songData == null}
             className="text-xl font-mono text-foreground bg-transparent border-none outline-none w-16 p-0 hover:bg-white/5 focus:bg-white/10 rounded transition-colors text-center disabled:opacity-40 disabled:cursor-default"

@@ -21,6 +21,7 @@ export interface ActivityEvent {
       // last audited 2026-08-12:
       | 'song-deleted' | 'idea-deleted' | 'track-restored' | 'volume-changed' | 'pan-changed'
       | 'section-restored' | 'section-hidden' | 'timeline-reordered' | 'section-length-changed' | 'clip-trim-adjusted'
+      | 'tempo-changed' | 'time-signature-changed'
       | 'clip-trim-applied-to-instances' | 'timeline-cleared' | 'idea-hidden'
       | 'idea-restored' | 'clip-metadata-edited' | 'clip-removed' | 'file-uploaded'
       | 'clip-comment-added' | 'clip-comment-reply' | 'clip-comment-edited'
@@ -109,6 +110,7 @@ All tier-2 events resolve the actor from `req.session.userId → storage.getUser
 | `clip-replaced` | Yes | |
 | `timeline-reordered` | No — sort-only | A clip drag's batch save (`PUT /api/songs/:songId/timeline-clips/offsets`) logs one row per request; a single `PATCH /api/timeline-clips/:id` with `sectionOffset` logs one too, deduped via a 5-second lookback scoped to `songId + type + instrument + sectionName`; a section header reorder logs one. |
 | `section-length-changed` | No — sort-only | `PUT /api/songs/:songId/sections/base-length` (the section-end handle). Arrangement only; bumps the song in Your Songs. |
+| `tempo-changed` / `time-signature-changed` | No — sort-only | `PATCH /api/songs/:id`, only when the value actually changes. The timeline poll reads the latest row's author for the bandmate toast ("Jordan changed the tempo to 90 BPM"). Bumps the song in Your Songs. |
 | `clip-removed-from-timeline` | Yes | |
 | `clip-trim-adjusted` | No — sort-only | Single-clip drag trim. Split from the old shared `clip-trimmed` type this session. |
 | `clip-trim-applied-to-instances` | Yes | Explicit bulk "Apply Trim to All Instances" action. Split from `clip-trimmed`; distinct from the drag-trim case above — was previously indistinguishable in the log. |
@@ -180,6 +182,7 @@ This grouping predates the read-path filter and originally assumed every item he
 37b. **`clip-trim-applied-to-instances`** — logged from `POST /api/timeline-clips/apply-trim-to-instances`, covering both the "Apply Trim to All Instances" and "Reset Trim on All Instances" actions. Feed-visible — an explicit bulk action, unlike the single-clip drag trim above.
 38. **`timeline-reordered`** — logged once per request by `PUT /api/songs/:songId/timeline-clips/offsets` (a clip drag and the clips it pushes), by `PUT /api/songs/:songId/sections/order`, and by `PATCH /api/timeline-clips/:id` when `sectionOffset` is sent (that one deduped via a 5-second lookback scoped to `songId + type + instrument + sectionName`; see "Known dedup tradeoffs" above).
 38b. **`section-length-changed`** — logged from `PUT /api/songs/:songId/sections/base-length`. Sort-only.
+38c. **`tempo-changed`** / **`time-signature-changed`** — logged from `PATCH /api/songs/:id` when `bpm` / `timeSignature` actually changes (a resend of the same value logs nothing; a request changing both logs both), author from the session. Sort-only. `latestTempoAuthors` (`storage.ts`) reads the latest of each for `GET /api/songs/:id/timeline`'s `bpmChangedBy` / `timeSignatureChangedBy`.
 39. **`timeline-cleared`** — logged from `DELETE /api/songs/:songId/timeline-clips/non-final`.
 40. **`song-added-to-album`** — logged from `POST /api/albums/:id/songs`. Deduped on `bandId + type` within a 5-second window (looser than other dedup keys here — `activity_log` has no `albumId` column to scope tighter) so the album song picker's sequential per-song POSTs collapse to one row.
 41. **`song-removed-from-album`** — logged from `DELETE /api/albums/:id/songs/:songId`. No dedup (not a batch-prone action).
