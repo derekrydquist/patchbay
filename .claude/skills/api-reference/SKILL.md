@@ -31,7 +31,9 @@ GET    /api/settings                     — returns { defaultInstruments, defau
                                            auto-seeds factory defaults on first call if the row is missing
 PATCH  /api/settings                     — partial update; body: { defaultInstruments?, defaultSections?,
                                            defaultBpm? }; uses INSERT … ON CONFLICT DO UPDATE so the
-                                           global row is always present; returns { ok: true }
+                                           global row is always present; returns { ok: true }; 400 for a
+                                           defaultBpm that isn't a whole number from 20 to 300 (null
+                                           included; left out = unchanged)
 
 GET    /api/songs                        — list all songs (ordered by createdAt); each song is
                                            annotated with `hasFiles: boolean` — computed via a
@@ -44,7 +46,9 @@ POST   /api/songs                        — create a song; body: { name, bpm?, 
                                            `type === "idea"`, `seedSong` is skipped so the new
                                            song has no instrument tracks or sections bootstrapped;
                                            always logs a `song-created` or `idea-created` activity
-                                           event with the session-resolved username
+                                           event with the session-resolved username; 400 for a bpm
+                                           outside 20–300 (a fraction is refused by the schema); null or
+                                           left out (no tempo, every Idea) is allowed
 PATCH  /api/songs/:id                    — partial update of song metadata; 400 for a bpm that isn't a whole
                                            number from 20 to 300 (null is allowed); logs a sort-only
                                            `tempo-changed` / `time-signature-changed` row (session author)

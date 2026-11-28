@@ -12,6 +12,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Button } from '@/components/ui/button';
 import { ProfileSettingsModal } from '@/components/ProfileSettingsModal';
 import { cn, capitalize } from '@/lib/utils';
+import { apiRequest } from '@/lib/queryClient';
+import { useToast } from '@/hooks/use-toast';
+import { SONG_BPM_MIN, SONG_BPM_MAX, clampSongBpm } from '@shared/songTempo';
 
 interface AppHeaderProps {
   /** Rendered before the logo — e.g. a back-navigation button */
@@ -47,6 +50,7 @@ export function AppHeader({ preLogoSlot, activeNav, postLogoSlot, actionSlot, pr
   const [, setLocation] = useLocation();
 
   const queryClient = useQueryClient();
+  const { toast } = useToast();
   const [draftInstruments, setDraftInstruments] = useState<string[]>([]);
   const [draftSections, setDraftSections] = useState<string[]>([]);
   const [draftBpm, setDraftBpm] = useState('120');
@@ -61,18 +65,18 @@ export function AppHeader({ preLogoSlot, activeNav, postLogoSlot, actionSlot, pr
   });
 
   const saveSettings = useMutation({
-    mutationFn: () => fetch('/api/settings', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        defaultInstruments: draftInstruments,
-        defaultSections: draftSections,
-        defaultBpm: parseInt(draftBpm, 10) || 120,
-      }),
+    mutationFn: () => apiRequest('PATCH', '/api/settings', {
+      defaultInstruments: draftInstruments,
+      defaultSections: draftSections,
+      defaultBpm: clampSongBpm(draftBpm) ?? 120,
     }).then(r => r.json()),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['settings'] });
       setShowProjectSettings(false);
+    },
+    // Throws on a non-2xx (apiRequest), so a refused save keeps the dialog open.
+    onError: (err: Error) => {
+      toast({ title: "Couldn't save settings", description: err.message, variant: 'destructive' });
     },
   });
 
@@ -427,10 +431,11 @@ export function AppHeader({ preLogoSlot, activeNav, postLogoSlot, actionSlot, pr
               <Label className="text-[10px] uppercase tracking-[0.2em] text-primary/70 font-bold">Default BPM</Label>
               <Input
                 type="number"
-                min={40}
-                max={999}
+                min={SONG_BPM_MIN}
+                max={SONG_BPM_MAX}
                 value={draftBpm}
                 onChange={e => setDraftBpm(e.target.value)}
+                onBlur={() => setDraftBpm(String(clampSongBpm(draftBpm) ?? 120))}
                 className="bg-black/40 border-white/10 text-sm focus-visible:ring-primary/50 w-32"
               />
             </div>

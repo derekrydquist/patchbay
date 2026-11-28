@@ -10,6 +10,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { cn } from '@/lib/utils';
 import { ExportDialog } from './ExportDialog';
 import { DEFAULT_BPM, formatBarsBeats } from '@/lib/musical-time';
+import { SONG_BPM_MIN, SONG_BPM_MAX } from '@shared/songTempo';
 
 const TIME_SIGNATURES = ['4/4', '3/4', '6/8', '2/4', '5/4'];
 const METRONOME_SUBDIVISIONS = ['1/4', '1/8', '1/16'] as const;
@@ -182,8 +183,8 @@ export function Transport({ songId = 'patchbay-default' }: { songId?: string }) 
       setBpmInput(bpm !== null ? String(bpm) : '');
       return;
     }
-    if (newBpm < 20) newBpm = 20;
-    if (newBpm > 300) newBpm = 300;
+    if (newBpm < SONG_BPM_MIN) newBpm = SONG_BPM_MIN;
+    if (newBpm > SONG_BPM_MAX) newBpm = SONG_BPM_MAX;
     setBpmInput(String(newBpm));
     // Unchanged (e.g. focus then blur): nothing to save, and a bandmate's change waiting
     // on the box's focus is applied rather than overwritten.

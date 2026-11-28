@@ -196,6 +196,57 @@ describe.skipIf(!fs.existsSync(SOURCE))('song tempo and the timeline', () => {
     });
   });
 
+  describe('POST /api/songs bpm limits', () => {
+    const songCount = () => (raw.prepare("SELECT count(*) AS n FROM songs WHERE band_id = 'b1'").get() as { n: number }).n;
+
+    it.each([19, 301, 0, 120.5, 999])('refuses bpm %s with a 400 and creates nothing', async (bpm) => {
+      const before = songCount();
+      const { status, body } = await send('POST', '/api/songs', { name: 'New', bpm, sections: ['Intro'], instruments: ['Drums'] });
+      expect(status).toBe(400);
+      // A fraction is already refused by the song schema, with its own wording.
+      expect(String(body?.message)).toMatch(Number.isInteger(bpm) ? /20 to 300/ : /integer/);
+      expect(songCount()).toBe(before);
+    });
+
+    it.each([20, 300, 140])('accepts bpm %s', async (bpm) => {
+      const { status, body } = await send('POST', '/api/songs', { name: `Song ${bpm}`, bpm, sections: ['Intro'], instruments: ['Drums'] });
+      expect(status).toBeLessThan(300);
+      expect(body?.bpm).toBe(bpm);
+    });
+
+    it('still accepts no tempo (null or left out), as for every Idea', async () => {
+      const a = await send('POST', '/api/songs', { name: 'No tempo', bpm: null, sections: ['Intro'], instruments: ['Drums'] });
+      expect(a.status).toBeLessThan(300);
+      expect(a.body?.bpm).toBeNull();
+      const b = await send('POST', '/api/songs', { name: 'An idea', type: 'idea', sections: [] });
+      expect(b.status).toBeLessThan(300);
+      expect(b.body?.bpm).toBeNull();
+    });
+  });
+
+  describe('PATCH /api/settings defaultBpm limits', () => {
+    const storedDefault = async () => (await send('GET', '/api/settings')).body?.defaultBpm;
+
+    it.each([19, 301, 120.5, null, '120'])('refuses defaultBpm %s with a 400 and stores nothing', async (defaultBpm) => {
+      const before = await storedDefault();
+      const { status, body } = await send('PATCH', '/api/settings', { defaultBpm });
+      expect(status).toBe(400);
+      expect(String(body?.message)).toMatch(/20 to 300/);
+      expect(await storedDefault()).toBe(before);
+    });
+
+    it.each([20, 300, 96])('accepts defaultBpm %s', async (defaultBpm) => {
+      expect((await send('PATCH', '/api/settings', { defaultBpm })).status).toBe(200);
+      expect(await storedDefault()).toBe(defaultBpm);
+    });
+
+    it('a save without defaultBpm leaves it unchanged', async () => {
+      await send('PATCH', '/api/settings', { defaultBpm: 110 });
+      expect((await send('PATCH', '/api/settings', { defaultSections: ['Intro', 'Outro'] })).status).toBe(200);
+      expect(await storedDefault()).toBe(110);
+    });
+  });
+
   describe('PATCH /api/songs/:id bpm limits', () => {
     it.each([19, 301, 0, -5, 120.5, 1000])('refuses bpm %s with a 400 and stores nothing', async (bpm) => {
       const { status, body } = await send('PATCH', '/api/songs/s1', { bpm });

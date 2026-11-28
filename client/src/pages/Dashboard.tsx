@@ -101,6 +101,7 @@ import { AppHeader } from '@/components/AppHeader';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/hooks/use-toast';
 import { ToastAction } from '@/components/ui/toast';
+import { SONG_BPM_MIN, SONG_BPM_MAX, clampSongBpm } from '@shared/songTempo';
 
 const DEFAULT_SECTIONS = ['Intro', 'Verse 1', 'Chorus 1', 'Verse 2', 'Chorus 2', 'Bridge', 'Outro'];
 const DEFAULT_INSTRUMENTS = ['Drums', 'Bass', 'Guitar 1', 'Guitar 2', 'Vocals'];
@@ -2280,7 +2281,8 @@ export default function Dashboard() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: promoteSongName.trim(),
-          bpm: settings?.defaultBpm ?? 120,
+          // Clamped: a default saved before the 20–300 limit would now be refused.
+          bpm: clampSongBpm(settings?.defaultBpm ?? 120) ?? 120,
           sections: settings?.defaultSections ?? DEFAULT_SECTIONS,
           instruments: settings?.defaultInstruments ?? DEFAULT_INSTRUMENTS,
           type: 'song',
@@ -2728,7 +2730,7 @@ export default function Dashboard() {
     if (!newName.trim()) return;
     createSong.mutate({
       name: newName.trim(),
-      bpm: newBpm ? parseInt(newBpm, 10) : null,
+      bpm: clampSongBpm(newBpm),
       sections: newSections.length > 0 ? newSections : (settings?.defaultSections ?? DEFAULT_SECTIONS),
       instruments: newInstruments.length > 0 ? newInstruments : (settings?.defaultInstruments ?? DEFAULT_INSTRUMENTS),
     });
@@ -4299,11 +4301,12 @@ export default function Dashboard() {
                 <Label className="text-xs font-bold uppercase tracking-widest text-muted-foreground">BPM</Label>
                 <Input
                   type="number"
-                  min={40}
-                  max={999}
+                  min={SONG_BPM_MIN}
+                  max={SONG_BPM_MAX}
                   placeholder="120"
                   value={newBpm}
                   onChange={e => setNewBpm(e.target.value)}
+                  onBlur={() => { const v = clampSongBpm(newBpm); setNewBpm(v == null ? '' : String(v)); }}
                   className="bg-black/40 border-white/10 text-sm focus-visible:ring-primary/50"
                 />
               </div>

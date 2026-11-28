@@ -18,6 +18,7 @@ import { z } from "zod";
 import { parseBuffer } from "music-metadata";
 import { eq, and, ne, count, asc, desc, gte, max, min, inArray, isNull, not } from "drizzle-orm";
 import { db, sqlite } from "./db";
+import { isValidSongBpm, SONG_BPM_ERROR } from "@shared/songTempo";
 import { storage, DEFAULT_INSTRUMENTS, DEFAULT_SECTIONS, insertProductionTaskForSection, ensureSongSection, getSongSections, getSongTempo, latestTempoAuthors, computeSongLayout, songPickupLeftLimit, sectionAppendOffset, writeTimelineClipTrim, applyTrimToInstances, updateTimelineClipKeepingSpot, moveSongSection, setSongSectionBaseLength, SectionBaseLengthError, SectionBaseLengthNotOnTimelineError, insertTimelineClipPlaced, insertTimelineClipWithPushes, PushedClipError, SectionNotOnTimelineError, setTimelineClipOffsets, sectionPlacementClips, TimelineOverlapError, PickupLimitError, TailLimitError, withTailCutCheck, TrimValidationError, ReplaceTooShortError, LooseFileNotFoundError, ClipNotLooseableError, ClipNotDeletableError, othersCommentTimestamp, taskSectionHiddenSql, DEMO_BAND_ID, DEMO_GUEST_ID } from "./storage";
 import { SectionMoveError, type SectionPlacementHint } from "@shared/sectionOrder";
 import { parseSectionBaseLengthBody } from "@shared/sectionBaseLength";
@@ -61,9 +62,6 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 const updateSongBody = insertSongSchema.partial();
-// PATCH /api/songs/:id's tempo limits (Transport clamps its tempo box to the same).
-const SONG_BPM_MIN = 20;
-const SONG_BPM_MAX = 300;
 
 // The user-editable subset of a loose file's metadata (ClipInfoWindow's Musical
 // Intelligence + Meta Tags). .strict() rejects every other key with a 400.
@@ -824,6 +822,11 @@ export async function registerRoutes(
 
   app.patch("/api/settings", requireBand, async (req, res) => {
     const { defaultInstruments, defaultSections, defaultBpm } = req.body;
+    // Song tempo limits (shared/songTempo.ts). Left out = unchanged; null is refused
+    // (the column is NOT NULL, so it used to fail with a 500).
+    if (defaultBpm !== undefined && !isValidSongBpm(defaultBpm)) {
+      return res.status(400).json({ message: SONG_BPM_ERROR });
+    }
     await storage.updateSettings(req.bandId!, { defaultInstruments, defaultSections, defaultBpm });
     res.json({ ok: true });
   });
@@ -917,6 +920,10 @@ export async function registerRoutes(
     if (!parsed.success) {
       return res.status(400).json({ message: parsed.error.issues[0].message });
     }
+    // Song tempo limits (shared/songTempo.ts). Null (no tempo; every Idea) is still allowed.
+    if (parsed.data.bpm != null && !isValidSongBpm(parsed.data.bpm)) {
+      return res.status(400).json({ message: SONG_BPM_ERROR });
+    }
     const song = await storage.createSong(parsed.data, req.bandId!);
     if (song.type !== 'idea') {
       await storage.seedSong(song.id, instruments, song.sections);
@@ -959,10 +966,9 @@ export async function registerRoutes(
     if (!parsed.success) {
       return res.status(400).json({ message: parsed.error.issues[0].message });
     }
-    // Same limits as Transport's tempo box. Null (no stored tempo) is still allowed.
-    const bpm = parsed.data.bpm;
-    if (bpm != null && (!Number.isInteger(bpm) || bpm < SONG_BPM_MIN || bpm > SONG_BPM_MAX)) {
-      return res.status(400).json({ message: `Tempo must be a whole number from ${SONG_BPM_MIN} to ${SONG_BPM_MAX} BPM.` });
+    // Song tempo limits (shared/songTempo.ts). Null (no stored tempo) is still allowed.
+    if (parsed.data.bpm != null && !isValidSongBpm(parsed.data.bpm)) {
+      return res.status(400).json({ message: SONG_BPM_ERROR });
     }
     const before = getSongTempo(id);
     const song = await storage.updateSong(id, parsed.data);
